@@ -1,0 +1,221 @@
+# lead-flow
+
+A client books a visit on a salon's site. A few seconds later the booking is a
+row in the owner's Google Sheet, and the owner has a Telegram message with the
+details and, if the client left a comment, a draft reply to check and send.
+
+It is an [n8n](https://n8n.io) workflow fed by signed webhooks from
+[booking-api](https://github.com/koliader/booking-api). The problem it solves is
+not moving data from one service to another, but doing so without losing a
+booking or announcing it twice when one of those services is down.
+
+**The salon is fictional.** So are all names and phone numbers here. This is a
+portfolio project, not a product in use.
+
+## How it works
+
+```mermaid
+flowchart TB
+    site[POST /bookings] --> api[booking-api]
+    api -->|one transaction| db[(booking + outbox event)]
+    db --> dispatcher
+    dispatcher -->|"signed webhook, retried until 2xx"| gate
+
+    subgraph lead-flow
+        gate[gate: n8n ready?] --> check{signature and<br/>timestamp valid?}
+        check -->|no| refuse[401]
+        check -->|yes| seen{event already<br/>handled?}
+        seen -->|yes| ok[200]
+        seen -->|no, has a comment| ai[Claude: type,<br/>wishes, draft]
+        seen -->|no comment| row
+        ai -->|answer or failure| row[Google Sheets row]
+        row --> tg[Telegram message<br/>to the owner]
+        tg --> ok
+    end
+```
+
+- **Signature.** HMAC-SHA256 over `<timestamp>.<raw body>`, compared in constant
+  time; a timestamp more than 5 minutes off is refused. booking-api signs every
+  attempt anew, so its late retries still pass.
+- **Once per event.** Ids of handled events are kept in an n8n data table, on the
+  same volume as the rest of n8n's data. An event is `recorded` after its row is
+  written and `notified` after the message is sent, and n8n answers 2xx only
+  then. A retry continues from where the previous attempt stopped.
+- **AI.** Claude gets the service and the comment, never the name or the phone.
+  The comment is passed as data, apart from the instructions. The answer has to
+  match a JSON schema, which is checked again in the workflow, and a draft with a
+  link or a number the client did not write is thrown away: the model knows
+  neither prices nor free times.
+- **Nothing is sent to the client.** The draft goes to the owner, marked as one
+  to check.
+- **Cells are text.** Rows are written in the `RAW` mode of the Sheets API, so
+  `=IMPORTXML(...)` in a comment stays a comment and `+359...` keeps its plus.
+
+The message, with an answer made up for the tests:
+
+```text
+Нов час: Боядисване
+Майстор: Мария
+Кога: сряда, 13.01.2027, 14:00
+Клиент: Петя Измислена
+Телефон: +359 88 000 0002
+Коментар: Здравейте! Колко струва боядисването за дълга коса и имате ли свободен час в събота?
+Тип: Въпрос
+Пожелания: Без силен аромат
+
+Чернова от AI. Проверете я, преди да я изпратите:
+Здравейте! Салонът ще провери и ще Ви отговори.
+```
+
+## Setup
+
+Requires Docker with Compose 2.24.4 or newer.
+
+### 1. Start n8n
+
+```bash
+cp .env.example .env
+openssl rand -hex 32   # N8N_ENCRYPTION_KEY in .env
+openssl rand -hex 32   # WEBHOOK_SECRET in .env
+docker compose up -d --wait
+```
+
+Open http://localhost:5678, create the owner account (it stays in your n8n), and
+import the workflow:
+
+```bash
+docker compose exec n8n n8n import:workflow --input=/workflows/lead-flow.json
+```
+
+It appears in the list as *Lead flow: new bookings*. The next steps fill in what
+the file deliberately leaves out: credentials, the spreadsheet and the chat.
+
+### 2. Signature
+
+Open the node *Compute signature*, create a credential of the type *Crypto* and
+put `WEBHOOK_SECRET` from `.env` into *Hmac Secret*.
+
+### 3. Telegram
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
+2. Write anything to the bot from the owner's account: a bot cannot write first.
+3. Find the chat id: open `https://api.telegram.org/bot<token>/getUpdates` and
+   take `message.chat.id`.
+4. In the node *Notify owner in Telegram* create a *Telegram API* credential with
+   the token, and replace `YOUR_CHAT_ID`.
+
+### 4. Google Sheets
+
+1. In the [Google Cloud console](https://console.cloud.google.com) create a
+   project, enable the **Google Sheets API**, create a service account and a JSON
+   key for it.
+2. Create a spreadsheet, name its tab `Записвания` and leave it empty: the first
+   booking writes the header row. Share it with the service account's email as an
+   editor.
+3. In the node *Write to Google Sheets* create a *Google Service Account API*
+   credential with `client_email` and `private_key` from the JSON file, and
+   replace `YOUR_SPREADSHEET_ID` with the part of the spreadsheet's URL between
+   `/d/` and `/edit`.
+
+Columns can be moved and new ones added, but their names have to stay.
+
+### 5. AI
+
+Create an API key in the [Claude Console](https://platform.claude.com), and an
+*Anthropic* credential with it in the node *Ask Claude*. The model is set in
+*Prepare AI request*.
+
+To do without AI, deactivate the node *Ask Claude* (right click, *Deactivate*).
+Messages then come without a draft.
+
+### 6. Publish and test
+
+Save and press **Publish**. Then send a test booking:
+
+```bash
+scripts/send-test-event.sh events/question.json
+```
+
+It prints `{"status":"processed"}`, and the row and the message appear. `events/`
+also has an ordinary booking, one without a comment and one that tries to give
+the model orders. Each run is a new booking; to see a repeat being recognised,
+pass the id that the previous run printed:
+
+```bash
+scripts/send-test-event.sh events/question.json <event id>
+```
+
+### 7. Connect booking-api
+
+In booking-api's `app.env`, with the same secret as above:
+
+```env
+WEBHOOK_URL=http://127.0.0.1:5678/webhook/bookings
+WEBHOOK_SECRET=<WEBHOOK_SECRET from .env>
+```
+
+This works for booking-api started on the host (`make run`). In a container
+`127.0.0.1` is the container itself: use `http://gate:5678/webhook/bookings` and
+connect it to this network, again after every time the container is recreated:
+
+```bash
+docker network connect lead-flow_default booking-api-api-1
+```
+
+## When something fails
+
+| What | What happens |
+|---|---|
+| n8n is down or starting | The event waits in booking-api's outbox and is retried with growing pauses for 4 to 9 hours |
+| Google Sheets fails | No message yet, n8n answers 5xx, the retry starts over. If the row was written after all, it is found by its event id and updated |
+| Telegram fails | n8n answers 5xx; the retry sends the message without writing the row again |
+| Claude fails, is slower than 10 seconds, declines or answers off the schema | The row and the message go out without a draft, and the message says so |
+| n8n is slower than the 15 seconds booking-api waits | booking-api sends the event again; that waits for the first run and then finds the event handled |
+| A service hangs | The run is stopped after a minute, and the next one starts |
+| All retries are used up | The event stays in booking-api's `outbox` table as `failed`. Its README shows how to send it again |
+
+### Why there is a gate
+
+While it starts, n8n 2.49.9 answers `200 n8n is starting up. Please wait` to any
+request, webhooks included. A sender takes that for success, and the booking is
+lost. [gate/gate.mjs](gate/gate.mjs), a few lines of Node.js in front of n8n,
+closes connections until n8n reports that it is ready.
+
+## Tests
+
+```bash
+test/run.sh
+```
+
+imports the workflow into an empty n8n and runs it against local stand-ins for
+Google, Telegram and the Claude API: bad signatures, repeats, failures of each
+service, a restart of n8n, hostile comments. The workflow is the file from
+`workflows/`; only credentials are added. Inside the test network the real host
+names lead to [test/stub.mjs](test/stub.mjs), and there is no way out of it.
+
+The stand-ins follow the public documentation of these APIs, so they show how the
+workflow behaves, not that Google, Telegram or Anthropic accept its requests, and
+not how good the drafts are. That takes real keys: see step 6 above.
+
+## Limits
+
+- **Two messages are possible.** If n8n dies after Telegram has taken the message
+  and before that is written down, the retry sends it again. Telegram has no way
+  to ask for a message only once.
+- **One booking at a time.** Runs are limited to one, which is what makes repeats
+  safe. A salon will not notice; a busy site would need a different design.
+- **The comment goes to Anthropic as it is.** If the client writes a name or a
+  phone number into it, the model sees them. Turn the AI off if that is a problem.
+- **The instructions to the model lower the risk of prompt injection, they do not
+  remove it.** What limits the damage is that the model has no tools, knows
+  nothing about other clients, and its text reaches only the owner.
+- **Personal data** stays in n8n's executions for a week and in the spreadsheet
+  until you delete it. The table of handled events has only ids, and is never
+  cleaned.
+- **New bookings only.** A visit cancelled or moved later does not change the row.
+- n8n listens on 127.0.0.1. To receive webhooks from another machine it needs a
+  reverse proxy with HTTPS.
+
+## License
+
+[MIT](LICENSE)
