@@ -1,0 +1,44 @@
+# n8n with the lead-flow workflow. See README.md for the setup.
+name: lead-flow
+
+services:
+  n8n:
+    image: n8nio/n8n:2.49.9
+    environment:
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?set it in .env, see .env.example}
+      GENERIC_TIMEZONE: Europe/Sofia
+      TZ: Europe/Sofia
+      # One booking at a time. A retry that arrives while the first attempt is
+      # still running waits for it, and then finds the event already handled.
+      N8N_CONCURRENCY_PRODUCTION_LIMIT: 1
+      # The signature check needs timingSafeEqual. Nothing else is allowed in.
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto
+      # Executions hold clients' names and phone numbers: keep them for a week.
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: 168
+      N8N_DIAGNOSTICS_ENABLED: "false"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./workflows:/workflows:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:5678/healthz/readiness"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  # The only way to n8n. Keeps requests out until n8n can handle them, see
+  # gate/gate.mjs.
+  gate:
+    image: n8nio/n8n:2.49.9 # only for the Node.js in it
+    entrypoint: ["node", "/gate/gate.mjs"]
+    init: true
+    # Local only: the editor and the webhook are not exposed to the network.
+    ports: ["127.0.0.1:5678:5678"]
+    volumes:
+      - ./gate:/gate:ro
+    restart: unless-stopped
+
+volumes:
+  # Credentials, executions and the table of handled events.
+  n8n_data:
