@@ -1,0 +1,1 @@
+{"id":"EVENT_ID","type":"booking.created","occurred_at":"2026-12-12T09:15:00Z","data":{"booking_id":"00000000-0000-4000-8000-000000000003","client_name":"Гергана Тестова","phone":"0880000003","comment":"","service":"Маникюр с гел лак","master":"Елена","starts_at":"2027-01-14T09:30:00Z","ends_at":"2027-01-14T10:30:00Z","timezone":"Europe/Sofia"}}
