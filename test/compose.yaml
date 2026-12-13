@@ -1,0 +1,55 @@
+# The n8n service of ../compose.yaml on an isolated network, where the names of
+# Google, Telegram and Anthropic lead to a local stub. The workflow under test is
+# the real one: only the credentials are added. Started by run.sh.
+name: lead-flow-test
+
+services:
+  n8n:
+    extends:
+      file: ../compose.yaml
+      service: n8n
+    environment:
+      NODE_EXTRA_CA_CERTS: /tmp-test/cert.pem
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_TEMPLATES_ENABLED: "false"
+    volumes:
+      - ${TEST_TMP:?run test/run.sh}:/tmp-test:ro
+    networks: [isolated]
+    restart: "no"
+
+  gate:
+    extends:
+      file: ../compose.yaml
+      service: gate
+    ports: !override ["127.0.0.1:${TEST_PORT:-5679}:5678"]
+    networks: [default, isolated]
+    restart: "no"
+
+  # Also runs the tests.
+  stub:
+    image: n8nio/n8n:2.49.9 # only for the Node.js in it
+    entrypoint: ["node", "/test/stub.mjs"]
+    init: true
+    environment:
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?run test/run.sh}
+    volumes:
+      - .:/test:ro
+      - ../events:/events:ro
+      - ${TEST_TMP}:/tmp-test:ro
+    networks:
+      isolated:
+        aliases:
+          - oauth2.googleapis.com
+          - sheets.googleapis.com
+          - api.telegram.org
+          - api.anthropic.com
+
+networks:
+  # Only for the gate's port on the host.
+  default:
+  # No route out: a request to a real service would fail.
+  isolated:
+    internal: true
+
+volumes:
+  n8n_data:
