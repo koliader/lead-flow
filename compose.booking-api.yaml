@@ -1,0 +1,11 @@
+# Lets a booking-api that runs in Docker reach the webhook, at
+# http://gate:5678/webhook/bookings. Its stack has to be up first: the network is
+# created there. Turned on by COMPOSE_FILE in .env.
+services:
+  gate:
+    networks: [default, booking-api]
+
+networks:
+  booking-api:
+    external: true
+    name: booking-api_default

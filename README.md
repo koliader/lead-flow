@@ -154,12 +154,13 @@ WEBHOOK_URL=http://127.0.0.1:5678/webhook/bookings
 WEBHOOK_SECRET=<WEBHOOK_SECRET from .env>
 ```
 
-This works for booking-api started on the host (`make run`). In a container
-`127.0.0.1` is the container itself: use `http://gate:5678/webhook/bookings` and
-connect it to this network, again after every time the container is recreated:
+This works for booking-api started on the host (`make run`). If it runs in Docker
+(`make up`), `127.0.0.1` is its own container. Then use
+`WEBHOOK_URL=http://gate:5678/webhook/bookings`, uncomment `COMPOSE_FILE` in
+`.env` here, and, with booking-api's stack up, join its network:
 
 ```bash
-docker network connect lead-flow_default booking-api-api-1
+docker compose up -d
 ```
 
 ## When something fails
