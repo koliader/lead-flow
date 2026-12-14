@@ -163,6 +163,43 @@ This works for booking-api started on the host (`make run`). If it runs in Docke
 docker compose up -d
 ```
 
+## Changing the workflow
+
+Do not import `workflows/lead-flow.json` again after the setup: that would wipe
+the credentials, the chat and the spreadsheet chosen in the editor. Use
+
+```bash
+scripts/update-live.sh --dry-run   # what would change
+scripts/update-live.sh             # change it; needs jq
+```
+
+It saves the running workflow to `backups/`, keeps what was set up by hand, and
+publishes the result. `--restore <file>` puts a saved one back. The three nodes
+that depend on the AI provider (*Prepare AI request*, *Ask Claude*, *Read AI
+answer*) are left as they are in n8n, so another provider can be used there.
+
+## Backups
+
+```bash
+scripts/backup.sh          # to ~/backups/lead-flow, the last 14 are kept
+scripts/restore-check.sh   # unpacks the latest one aside and looks inside
+```
+
+A copy has n8n's data and booking-api's database (booking-api has to run in
+Docker). It is on the same disk until you move it elsewhere, and it has clients'
+personal data in it. Keep `N8N_ENCRYPTION_KEY` apart from the copies: without it
+the credentials in them cannot be read, next to them it gives all of them away.
+
+To restore for real, with the old `.env` in place:
+
+```bash
+docker compose down
+docker run --rm -i -v lead-flow_n8n_data:/data --entrypoint sh n8nio/n8n:2.49.9 \
+  -c 'find /data -mindepth 1 -delete && tar -C /data -xzf -' < <copy>/n8n.tgz
+docker compose up -d
+docker exec -i booking-api-postgres-1 pg_restore -U root -d booking --clean --if-exists < <copy>/booking.dump
+```
+
 ## When something fails
 
 | What | What happens |
