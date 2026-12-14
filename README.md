@@ -13,9 +13,10 @@ booking or announcing it twice when one of those services is down.
 **The salon is fictional.** So are all names and phone numbers here. This is a
 portfolio project, not a product in use.
 
-**Not yet tried with the real services.** The workflow passes its tests against local
-stand-ins, but it has not been run with real Telegram, Google Sheets or Claude
-accounts. See [Tests](#tests).
+**Tried by hand with real Telegram and Google Sheets:** a booking made on the public
+[demo site](https://koliader.github.io/salon-demo/) reached both. Moving and cancelling
+a booking have only been tested against local stand-ins. The AI step was run through
+OpenRouter, not the Claude API that this workflow file uses. See [Tests](#tests).
 
 ## How it works
 
@@ -226,6 +227,20 @@ This works for booking-api started on the host (`make run`). If it runs in Docke
 docker compose up -d
 ```
 
+### 8. A booking-api on another machine
+
+n8n listens only on this machine. To try it with a booking-api that runs elsewhere,
+open a temporary public address (needs Node.js and
+[cloudflared](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)):
+
+```bash
+scripts/tunnel.mjs
+```
+
+It prints the `WEBHOOK_URL` for booking-api. Only `POST /webhook/bookings` gets
+through; the editor stays closed. The address changes with every start, and Cloudflare
+promises no uptime, so this is for a demo, not for a real salon.
+
 ## Changing the workflow
 
 Do not import `workflows/lead-flow.json` again after the setup: that would wipe
@@ -322,8 +337,8 @@ not how good the drafts are. That takes real keys: see step 6 above.
   what it is now. If the owner had confirmed it by then, there is no message and
   no draft, only the row.
 - **The client is not told** that a visit was moved or cancelled; the owner calls.
-- n8n listens on 127.0.0.1. To receive webhooks from another machine it needs a
-  reverse proxy with HTTPS.
+- n8n listens on 127.0.0.1. To receive webhooks from another machine for good it needs
+  a reverse proxy with HTTPS; `scripts/tunnel.mjs` is enough for a demo.
 
 ## License
 
