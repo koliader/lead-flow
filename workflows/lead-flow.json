@@ -315,11 +315,11 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2420,
+        2640,
         0
       ],
       "parameters": {
-        "jsCode": "// Three ways in: no comment (the model was not called), an answer, or an error\n// in place of one. Whatever is wrong with the answer, the owner is still told\n// about the booking, only without a draft.\nconst comment = $('Verify signature').first().json.event.data.comment.trim();\nconst TYPES = {\n  booking: 'Обикновен час',\n  question: 'Въпрос',\n  reschedule_or_cancel: 'Промяна или отказ',\n  other: 'Друго',\n};\nconst result = (type, wishes, draft, problem) => [{ json: { type, wishes, draft, problem } }];\n\nif (comment === '') {\n  return result(TYPES.booking, '', '', '');\n}\n\nconst response = $input.first().json;\nlet answer;\ntry {\n  const text = response.content.find((block) => block.type === 'text').text;\n  answer = JSON.parse(text);\n} catch {\n  return result('Неопределен', '', '', 'AI не отговори');\n}\n\n// The API is asked for this schema; a cut-off or refused answer ignores it.\nconst isText = (value, max) => typeof value === 'string' && value.length <= max;\nconst valid = response.stop_reason === 'end_turn'\n  && Object.keys(answer ?? {}).sort().join() === 'draft,type,wishes'\n  && Object.hasOwn(TYPES, answer.type)\n  && isText(answer.wishes, 500)\n  && isText(answer.draft, 1500) && answer.draft.trim() !== '';\nif (!valid) {\n  return result('Неопределен', '', '', 'AI върна невалиден отговор');\n}\n\n// A price, a time or a phone number is made of digits. One the client did not\n// write is one the model made up, and a link has no business in a draft.\nconst known = new Set(comment.match(/\\d+/g) ?? []);\nconst invented = (answer.draft.match(/\\d+/g) ?? []).some((number) => !known.has(number));\nif (invented || /https?:|www\\.|t\\.me/i.test(answer.draft)) {\n  return result(TYPES[answer.type], answer.wishes, '', 'черновата съдържаше непроверени числа или връзка');\n}\nreturn result(TYPES[answer.type], answer.wishes, answer.draft.trim(), '');"
+        "jsCode": "// Three ways in: no comment (the model was not called), an answer, or an error\n// in place of one. Whatever is wrong with the answer, the owner is still told\n// about the booking, only without a draft.\nconst comment = $('Verify signature').first().json.event.data.comment.trim();\nconst TYPES = {\n  booking: 'Обикновен час',\n  question: 'Въпрос',\n  reschedule_or_cancel: 'Промяна или отказ',\n  other: 'Друго',\n};\nconst result = (type, wishes, draft, problem) => [{ json: { type, wishes, draft, problem } }];\n\nif (comment === '') {\n  return result(TYPES.booking, '', '', '');\n}\n\nconst { text, finished } = $input.first().json;\nlet answer;\ntry {\n  answer = JSON.parse(text);\n} catch {\n  return result('Неопределен', '', '', 'AI не отговори');\n}\n\n// The API is asked for this schema; a cut-off or refused answer ignores it.\nconst isText = (value, max) => typeof value === 'string' && value.length <= max;\nconst valid = finished\n  && Object.keys(answer ?? {}).sort().join() === 'draft,type,wishes'\n  && Object.hasOwn(TYPES, answer.type)\n  && isText(answer.wishes, 500)\n  && isText(answer.draft, 1500) && answer.draft.trim() !== '';\nif (!valid) {\n  return result('Неопределен', '', '', 'AI върна невалиден отговор');\n}\n\n// A price, a time or a phone number is made of digits. One the client did not\n// write is one the model made up, and a link has no business in a draft.\nconst known = new Set(comment.match(/\\d+/g) ?? []);\nconst invented = (answer.draft.match(/\\d+/g) ?? []).some((number) => !known.has(number));\nif (invented || /https?:|www\\.|t\\.me/i.test(answer.draft)) {\n  return result(TYPES[answer.type], answer.wishes, '', 'черновата съдържаше непроверени числа или връзка');\n}\nreturn result(TYPES[answer.type], answer.wishes, answer.draft.trim(), '');"
       }
     },
     {
@@ -328,7 +328,7 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.4,
       "position": [
-        2640,
+        2860,
         0
       ],
       "parameters": {
@@ -362,7 +362,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2860,
+        3080,
         100
       ],
       "parameters": {
@@ -375,7 +375,7 @@
       "type": "n8n-nodes-base.googleSheets",
       "typeVersion": 4.7,
       "position": [
-        3080,
+        3300,
         100
       ],
       "parameters": {
@@ -414,7 +414,7 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        3300,
+        3520,
         100
       ],
       "parameters": {
@@ -472,7 +472,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3520,
+        3740,
         0
       ],
       "parameters": {
@@ -485,7 +485,7 @@
       "type": "n8n-nodes-base.telegram",
       "typeVersion": 1.2,
       "position": [
-        3740,
+        3960,
         0
       ],
       "parameters": {
@@ -505,7 +505,7 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        3960,
+        4180,
         0
       ],
       "parameters": {
@@ -563,7 +563,7 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.5,
       "position": [
-        4180,
+        4400,
         0
       ],
       "parameters": {
@@ -617,7 +617,7 @@
       ],
       "parameters": {
         "content": "## 3. AI, if there is a comment\nGets the service and the comment, nothing else. If it fails, the rest goes on without a draft.",
-        "width": 640,
+        "width": 860,
         "height": 620,
         "color": 7
       }
@@ -628,7 +628,7 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        2620,
+        2840,
         -240
       ],
       "parameters": {
@@ -636,6 +636,19 @@
         "width": 1720,
         "height": 620,
         "color": 7
+      }
+    },
+    {
+      "id": "lead-flow-27",
+      "name": "Read AI answer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        -120
+      ],
+      "parameters": {
+        "jsCode": "// The only place, with the two nodes before it, that knows whose API this is.\n// An error instead of an answer leaves text empty.\nconst { content, stop_reason } = $input.first().json;\nconst block = Array.isArray(content) ? content.find(({ type }) => type === 'text') : undefined;\n\nreturn [{ json: { text: block?.text ?? '', finished: stop_reason === 'end_turn' } }];"
       }
     }
   ],
@@ -775,7 +788,7 @@
       "main": [
         [
           {
-            "node": "Check AI answer",
+            "node": "Read AI answer",
             "type": "main",
             "index": 0
           }
@@ -871,6 +884,17 @@
         [
           {
             "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read AI answer": {
+      "main": [
+        [
+          {
+            "node": "Check AI answer",
             "type": "main",
             "index": 0
           }
