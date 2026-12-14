@@ -126,9 +126,8 @@ describe('a new booking', () => {
     await control({ answer: { type: 'other', wishes: link, draft: 'Здравейте!' } });
     await deliver(makeEvent('booking', { client_name: link, comment: link }));
     const { text } = (await state()).messages[0];
-    // Telegram makes no links inside <code>.
-    assert.equal(text.split(`<code>${link}</code>`).length - 1, 3);
-    assert.ok(!text.replace(/<code>.*?<\/code>/gs, '').includes(link), text);
+    assert.equal(text.split('http://example.\u2060com').length - 1, 3);
+    assert.ok(!text.includes(link), text);
   });
 
   test('with the longest comment and draft still fits into a message', async () => {
