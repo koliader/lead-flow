@@ -221,10 +221,16 @@ describe('the same event again', () => {
     const event = makeEvent('question');
     await control({ sheets: 'hang' });
     assert.ok((await deliver(event)).status >= 500);
-    assert.equal((await state()).messages.length, 0);
+    const before = await state();
+    assert.equal(before.messages.length, 0);
 
+    // This time the message goes first. The row has to be hanging too before the
+    // request is cut off, or it is simply written.
     const second = deliver(event);
-    while ((await state()).messages.length === 0) await pause(100);
+    for (let now = before; now.messages.length === 0 || now.hanging === before.hanging;) {
+      await pause(100);
+      now = await state();
+    }
     await control({ sheets: 'ok' }); // cuts the hanging request off
     assert.ok((await second).status >= 500);
 

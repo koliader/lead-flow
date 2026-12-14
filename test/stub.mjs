@@ -108,7 +108,7 @@ https.createServer(tls, async (req, res) => {
 
 http.createServer(async (req, res) => {
   const raw = await readBody(req);
-  if (req.url === '/state') return send(res, 200, state);
+  if (req.url === '/state') return send(res, 200, { ...state, hanging: hanging.length });
   for (const held of hanging.splice(0)) held.destroy();
   if (req.url === '/reset') state = fresh();
   if (req.url === '/control') {
