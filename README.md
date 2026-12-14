@@ -13,6 +13,10 @@ booking or announcing it twice when one of those services is down.
 **The salon is fictional.** So are all names and phone numbers here. This is a
 portfolio project, not a product in use.
 
+**Not yet tried with the real services.** The workflow passes its tests against local
+stand-ins, but it has not been run with real Telegram, Google Sheets or Claude
+accounts. See [Tests](#tests).
+
 ## How it works
 
 ```mermaid
