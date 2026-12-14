@@ -25,6 +25,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=lead-flow-stub \
   -addext "subjectAltName=DNS:oauth2.googleapis.com,DNS:sheets.googleapis.com,DNS:api.telegram.org,DNS:api.anthropic.com" \
   -keyout "$TEST_TMP/key.pem" -out "$TEST_TMP/cert.pem" 2>/dev/null
 node_ /test/with-credentials.mjs /workflows/lead-flow.json >"$TEST_TMP/workflow.json"
+# The ${...} below is JavaScript, not shell.
+# shellcheck disable=SC2016
 node_ -e '
   const [secret, privateKey] = process.argv.slice(1);
   const data = {
