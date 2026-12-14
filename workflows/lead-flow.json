@@ -118,7 +118,7 @@
     },
     {
       "id": "lead-flow-07",
-      "name": "Ensure event table",
+      "name": "Ensure delivery table",
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
@@ -128,7 +128,7 @@
       "parameters": {
         "resource": "table",
         "operation": "create",
-        "tableName": "lead_flow_events",
+        "tableName": "lead_flow_deliveries",
         "columns": {
           "column": [
             {
@@ -136,8 +136,20 @@
               "type": "string"
             },
             {
-              "name": "state",
+              "name": "attempts",
+              "type": "number"
+            },
+            {
+              "name": "type",
               "type": "string"
+            },
+            {
+              "name": "recorded",
+              "type": "boolean"
+            },
+            {
+              "name": "notified",
+              "type": "boolean"
             }
           ]
         },
@@ -148,7 +160,7 @@
     },
     {
       "id": "lead-flow-08",
-      "name": "Find event",
+      "name": "Find delivery",
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
@@ -161,7 +173,7 @@
         "dataTableId": {
           "__rl": true,
           "mode": "name",
-          "value": "lead_flow_events"
+          "value": "lead_flow_deliveries"
         },
         "matchType": "allConditions",
         "filters": {
@@ -180,7 +192,7 @@
     },
     {
       "id": "lead-flow-09",
-      "name": "Already notified?",
+      "name": "Already done?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.4,
       "position": [
@@ -198,7 +210,7 @@
           "conditions": [
             {
               "id": "condition",
-              "leftValue": "={{ $json.state === 'notified' }}",
+              "leftValue": "={{ $json.recorded === true && $json.notified === true }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -231,7 +243,7 @@
     },
     {
       "id": "lead-flow-11",
-      "name": "Has a comment?",
+      "name": "Ask the AI?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.4,
       "position": [
@@ -249,7 +261,7 @@
           "conditions": [
             {
               "id": "condition",
-              "leftValue": "={{ $('Verify signature').first().json.event.data.comment.trim() !== '' }}",
+              "leftValue": "={{ $('Verify signature').first().json.event.data.comment.trim() !== '' && $json.notified !== true && ($json.attempts ?? 0) < 3 }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -319,41 +331,22 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Three ways in: no comment (the model was not called), an answer, or an error\n// in place of one. Whatever is wrong with the answer, the owner is still told\n// about the booking, only without a draft.\nconst comment = $('Verify signature').first().json.event.data.comment.trim();\nconst TYPES = {\n  booking: 'Обикновен час',\n  question: 'Въпрос',\n  reschedule_or_cancel: 'Промяна или отказ',\n  other: 'Друго',\n};\nconst result = (type, wishes, draft, problem) => [{ json: { type, wishes, draft, problem } }];\n\nif (comment === '') {\n  return result(TYPES.booking, '', '', '');\n}\n\nconst { text, finished } = $input.first().json;\nlet answer;\ntry {\n  answer = JSON.parse(text);\n} catch {\n  return result('Неопределен', '', '', 'AI не отговори');\n}\n\n// The API is asked for this schema; a cut-off or refused answer ignores it.\nconst isText = (value, max) => typeof value === 'string' && value.length <= max;\nconst valid = finished\n  && Object.keys(answer ?? {}).sort().join() === 'draft,type,wishes'\n  && Object.hasOwn(TYPES, answer.type)\n  && isText(answer.wishes, 500)\n  && isText(answer.draft, 1500) && answer.draft.trim() !== '';\nif (!valid) {\n  return result('Неопределен', '', '', 'AI върна невалиден отговор');\n}\n\n// A price, a time or a phone number is made of digits. One the client did not\n// write is one the model made up, and a link has no business in a draft.\nconst known = new Set(comment.match(/\\d+/g) ?? []);\nconst invented = (answer.draft.match(/\\d+/g) ?? []).some((number) => !known.has(number));\nif (invented || /https?:|www\\.|t\\.me/i.test(answer.draft)) {\n  return result(TYPES[answer.type], answer.wishes, '', 'черновата съдържаше непроверени числа или връзка');\n}\nreturn result(TYPES[answer.type], answer.wishes, answer.draft.trim(), '');"
+        "jsCode": "// Three ways in: the model was not asked, an answer, or an error in place of one.\n// Whatever is wrong with the answer, the owner is still told about the booking,\n// only without a draft.\nconst comment = $('Verify signature').first().json.event.data.comment.trim();\nconst TYPES = {\n  booking: 'Обикновен час',\n  question: 'Въпрос',\n  reschedule_or_cancel: 'Промяна или отказ',\n  other: 'Друго',\n};\n// What an earlier attempt learned, for the row when the model has no answer now.\nconst UNKNOWN = $('Find delivery').first().json.type || 'Неопределен';\nconst result = (type, wishes, draft, problem) => [{ json: { type, wishes, draft, problem } }];\n\nif (comment === '') {\n  return result(TYPES.booking, '', '', '');\n}\n\n// The message has been sent, or the model was asked often enough: a retry every\n// half an hour for days should not call it each time.\nif (!$('Prepare AI request').isExecuted) {\n  return result(UNKNOWN, '', '', 'AI вече беше питан няколко пъти');\n}\n\nconst { text, finished } = $input.first().json;\nlet answer;\ntry {\n  answer = JSON.parse(text);\n} catch {\n  return result(UNKNOWN, '', '', 'AI не отговори');\n}\n\n// The API is asked for this schema; a cut-off or refused answer ignores it.\nconst isText = (value, max) => typeof value === 'string' && value.length <= max;\nconst valid = finished\n  && Object.keys(answer ?? {}).sort().join() === 'draft,type,wishes'\n  && Object.hasOwn(TYPES, answer.type)\n  && isText(answer.wishes, 500)\n  && isText(answer.draft, 1500) && answer.draft.trim() !== '';\nif (!valid) {\n  return result(UNKNOWN, '', '', 'AI върна невалиден отговор');\n}\n\n// A price, a time or a phone number is made of digits. One the client did not\n// write is one the model made up, and a link has no business in a draft.\nconst known = new Set(comment.match(/\\d+/g) ?? []);\nconst invented = (answer.draft.match(/\\d+/g) ?? []).some((number) => !known.has(number));\nif (invented || /https?:|www\\.|t\\.me/i.test(answer.draft)) {\n  return result(TYPES[answer.type], answer.wishes, '', 'черновата съдържаше непроверени числа или връзка');\n}\nreturn result(TYPES[answer.type], answer.wishes, answer.draft.trim(), '');"
       }
     },
     {
       "id": "lead-flow-15",
-      "name": "Row already written?",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2.4,
+      "name": "Route",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
       "position": [
-        2860,
+        3300,
         0
       ],
       "parameters": {
-        "conditions": {
-          "options": {
-            "caseSensitive": true,
-            "leftValue": "",
-            "typeValidation": "strict",
-            "version": 4
-          },
-          "conditions": [
-            {
-              "id": "condition",
-              "leftValue": "={{ $('Find event').first().json.state === 'recorded' }}",
-              "rightValue": "",
-              "operator": {
-                "type": "boolean",
-                "operation": "true",
-                "singleValue": true
-              }
-            }
-          ],
-          "combinator": "and"
-        },
-        "options": {}
+        "mode": "expression",
+        "numberOutputs": 4,
+        "output": "={{ $json.step }}"
       }
     },
     {
@@ -362,8 +355,8 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3080,
-        100
+        3540,
+        -160
       ],
       "parameters": {
         "jsCode": "// The keys are the column headers; the Sheets node writes them into an empty\n// sheet and matches them in one that has them.\nconst { id, data } = $('Verify signature').first().json.event;\nconst startsAt = DateTime.fromISO(data.starts_at).setZone(data.timezone);\n\nreturn [{\n  json: {\n    'Дата и час': startsAt.toFormat('yyyy-MM-dd HH:mm'),\n    'Клиент': data.client_name,\n    'Телефон': data.phone,\n    'Услуга': data.service,\n    'Майстор': data.master,\n    'Коментар': data.comment,\n    'Тип': $('Check AI answer').first().json.type,\n    'Статус': 'Нова',\n    'ID на събитието': id,\n  },\n}];"
@@ -375,8 +368,8 @@
       "type": "n8n-nodes-base.googleSheets",
       "typeVersion": 4.7,
       "position": [
-        3300,
-        100
+        3760,
+        -160
       ],
       "parameters": {
         "authentication": "serviceAccount",
@@ -406,7 +399,8 @@
           "cellFormat": "RAW",
           "useAppend": true
         }
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "lead-flow-18",
@@ -414,8 +408,8 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        3520,
-        100
+        3980,
+        -160
       ],
       "parameters": {
         "resource": "row",
@@ -423,7 +417,7 @@
         "dataTableId": {
           "__rl": true,
           "mode": "name",
-          "value": "lead_flow_events"
+          "value": "lead_flow_deliveries"
         },
         "matchType": "allConditions",
         "filters": {
@@ -439,7 +433,7 @@
           "mappingMode": "defineBelow",
           "value": {
             "event_id": "={{ $('Verify signature').first().json.event.id }}",
-            "state": "recorded"
+            "recorded": true
           },
           "matchingColumns": [],
           "schema": [
@@ -453,12 +447,12 @@
               "canBeUsedToMatch": true
             },
             {
-              "id": "state",
-              "displayName": "state",
+              "id": "recorded",
+              "displayName": "recorded",
               "required": false,
               "defaultMatch": false,
               "display": true,
-              "type": "string",
+              "type": "boolean",
               "canBeUsedToMatch": true
             }
           ]
@@ -472,11 +466,11 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3740,
-        0
+        3540,
+        40
       ],
       "parameters": {
-        "jsCode": "const { data } = $('Verify signature').first().json.event;\nconst { type, wishes, draft, problem } = $('Check AI answer').first().json;\nconst startsAt = DateTime.fromISO(data.starts_at).setZone(data.timezone).setLocale('bg');\n\n// Telegram's HTML mode needs exactly these three escaped.\nconst esc = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n\nconst line = (label, value) => `<b>${label}:</b> ${value}`;\n// Telegram turns addresses and @names into links. An invisible word joiner after\n// each dot and @ keeps a stranger's text from containing any.\nconst untrusted = (text) => esc(text.replace(/[.@](?=\\S)/g, '$&\\u2060'));\n\nconst lines = [\n  `<b>Нов час: ${esc(data.service)}</b>`,\n  line('Майстор', esc(data.master)),\n  line('Кога', startsAt.toFormat('cccc, dd.MM.yyyy, HH:mm')),\n  line('Клиент', untrusted(data.client_name)),\n  line('Телефон', esc(data.phone)),\n];\nif (data.comment.trim() !== '') {\n  lines.push(line('Коментар', untrusted(data.comment)), line('Тип', esc(type)));\n}\nif (wishes !== '') {\n  lines.push(line('Пожелания', untrusted(wishes)));\n}\nif (draft !== '') {\n  lines.push('', '<b>Чернова от AI. Проверете я, преди да я изпратите:</b>', `<pre>${esc(draft)}</pre>`);\n}\nif (problem !== '') {\n  lines.push('', `Няма чернова: ${esc(problem)}.`);\n}\nreturn [{ json: { text: lines.join('\\n') } }];"
+        "jsCode": "const { data } = $('Verify signature').first().json.event;\nconst { type, wishes, draft, problem } = $('Check AI answer').first().json;\nconst startsAt = DateTime.fromISO(data.starts_at).setZone(data.timezone).setLocale('bg');\n\n// Telegram's HTML mode needs exactly these three escaped.\nconst esc = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n\nconst line = (label, value) => `<b>${label}:</b> ${value}`;\n// Telegram turns addresses and @names into links. An invisible word joiner after\n// each dot and @ keeps a stranger's text from containing any.\nconst untrusted = (text) => esc(text.replace(/[.@](?=\\S)/g, '$&\\u2060'));\n\nconst lines = [\n  `<b>Нов час: ${esc(data.service)}</b>`,\n  line('Майстор', esc(data.master)),\n  line('Кога', startsAt.toFormat('cccc, dd.MM.yyyy, HH:mm')),\n  line('Клиент', untrusted(data.client_name)),\n  line('Телефон', esc(data.phone)),\n];\nif (data.comment.trim() !== '') {\n  lines.push(line('Коментар', untrusted(data.comment)), line('Тип', esc(type)));\n}\nif (wishes !== '') {\n  lines.push(line('Пожелания', untrusted(wishes)));\n}\nif (draft !== '') {\n  lines.push('', '<b>Чернова от AI. Проверете я, преди да я изпратите:</b>', `<pre>${esc(draft)}</pre>`);\n}\nif (problem !== '') {\n  lines.push('', `Няма чернова: ${esc(problem)}.`);\n}\nif (!$('Next step').first().json.recorded) {\n  lines.push('', 'Редът в таблицата още не е записан. Ще бъде добавен автоматично.');\n}\nreturn [{ json: { text: lines.join('\\n') } }];"
       }
     },
     {
@@ -485,8 +479,8 @@
       "type": "n8n-nodes-base.telegram",
       "typeVersion": 1.2,
       "position": [
-        3960,
-        0
+        3760,
+        40
       ],
       "parameters": {
         "resource": "message",
@@ -497,7 +491,8 @@
           "appendAttribution": false,
           "parse_mode": "HTML"
         }
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
       "id": "lead-flow-21",
@@ -505,8 +500,8 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        4180,
-        0
+        3980,
+        40
       ],
       "parameters": {
         "resource": "row",
@@ -514,7 +509,7 @@
         "dataTableId": {
           "__rl": true,
           "mode": "name",
-          "value": "lead_flow_events"
+          "value": "lead_flow_deliveries"
         },
         "matchType": "allConditions",
         "filters": {
@@ -530,7 +525,7 @@
           "mappingMode": "defineBelow",
           "value": {
             "event_id": "={{ $('Verify signature').first().json.event.id }}",
-            "state": "notified"
+            "notified": true
           },
           "matchingColumns": [],
           "schema": [
@@ -544,12 +539,12 @@
               "canBeUsedToMatch": true
             },
             {
-              "id": "state",
-              "displayName": "state",
+              "id": "notified",
+              "displayName": "notified",
               "required": false,
               "defaultMatch": false,
               "display": true,
-              "type": "string",
+              "type": "boolean",
               "canBeUsedToMatch": true
             }
           ]
@@ -563,8 +558,8 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.5,
       "position": [
-        4400,
-        0
+        3540,
+        220
       ],
       "parameters": {
         "respondWith": "json",
@@ -600,7 +595,7 @@
         -240
       ],
       "parameters": {
-        "content": "## 2. Every event once\nEvent ids live in the data table `lead_flow_events`, so they survive a restart. An event is `recorded` once its row is written and `notified` once the owner has the message. A repeat continues from there.",
+        "content": "## 2. Every event once\nThe data table `lead_flow_deliveries` survives a restart. For each event it has whether the row is `recorded` and the owner `notified`. A repeat does only what is missing.",
         "width": 820,
         "height": 620,
         "color": 7
@@ -616,7 +611,7 @@
         -240
       ],
       "parameters": {
-        "content": "## 3. AI, if there is a comment\nGets the service and the comment, nothing else. If it fails, the rest goes on without a draft.",
+        "content": "## 3. AI, if there is a comment\nGets the service and the comment, nothing else. If it fails, the rest goes on without a draft. Asked at most 3 times per event.",
         "width": 860,
         "height": 620,
         "color": 7
@@ -629,12 +624,12 @@
       "typeVersion": 1,
       "position": [
         2840,
-        -240
+        -320
       ],
       "parameters": {
-        "content": "## 4. Row, message, and only then 2xx\nIf Google or Telegram fails, n8n answers 5xx and booking-api sends the event again later. Nothing is sent to the client.",
-        "width": 1720,
-        "height": 620,
+        "content": "## 4. Row and message, each on its own\nIf one fails, the other still goes out. 2xx only when both are done; otherwise the run fails, and booking-api sends the event again later. Nothing is sent to the client.",
+        "width": 1380,
+        "height": 720,
         "color": 7
       }
     },
@@ -649,6 +644,101 @@
       ],
       "parameters": {
         "jsCode": "// The only place, with the two nodes before it, that knows whose API this is.\n// An error instead of an answer leaves text empty.\nconst { content, stop_reason } = $input.first().json;\nconst block = Array.isArray(content) ? content.find(({ type }) => type === 'text') : undefined;\n\nreturn [{ json: { text: block?.text ?? '', finished: stop_reason === 'end_turn' } }];"
+      }
+    },
+    {
+      "id": "lead-flow-28",
+      "name": "Save attempt",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2860,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "lead_flow_deliveries"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "event_id",
+              "condition": "eq",
+              "keyValue": "={{ $('Verify signature').first().json.event.id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "event_id": "={{ $('Verify signature').first().json.event.id }}",
+            "attempts": "={{ ($('Find delivery').first().json.attempts ?? 0) + 1 }}",
+            "type": "={{ $json.type }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "event_id",
+              "displayName": "event_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "attempts",
+              "displayName": "attempts",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "type",
+              "displayName": "type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "lead-flow-29",
+      "name": "Next step",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3080,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// The row and the message do not wait for each other: each is tried once per\n// attempt, and what failed is left for the next attempt. This node comes back\n// after each of them and picks an output of Route: 0 row, 1 message, 2 done,\n// 3 something is missing.\nconst before = $('Find delivery').first().json;\nconst recorded = before.recorded === true || $('Mark as recorded').isExecuted;\nconst notified = before.notified === true || $('Mark as notified').isExecuted;\nconst rowLeft = !recorded && !$('Build row').isExecuted;\nconst messageLeft = !notified && !$('Build message').isExecuted;\n\n// A service that hangs ends the whole run, and with it whatever came after. So\n// the row goes first only once: from the second attempt on, the message does.\nconst firstAttempt = (before.attempts ?? 0) === 0;\n\nlet step = recorded && notified ? 2 : 3;\nif (rowLeft && (firstAttempt || !messageLeft)) step = 0;\nelse if (messageLeft) step = 1;\n\nreturn [{ json: { step, recorded, notified } }];"
+      }
+    },
+    {
+      "id": "lead-flow-30",
+      "name": "Ask for a retry",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        3760,
+        220
+      ],
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "={{ 'Left for the next attempt: ' + [$json.recorded ? '' : 'the row', $json.notified ? '' : 'the message'].filter(Boolean).join(' and ') }}"
       }
     }
   ],
@@ -701,7 +791,7 @@
       "main": [
         [
           {
-            "node": "Ensure event table",
+            "node": "Ensure delivery table",
             "type": "main",
             "index": 0
           }
@@ -709,64 +799,6 @@
         [
           {
             "node": "Refuse",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Ensure event table": {
-      "main": [
-        [
-          {
-            "node": "Find event",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Find event": {
-      "main": [
-        [
-          {
-            "node": "Already notified?",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Already notified?": {
-      "main": [
-        [
-          {
-            "node": "Acknowledge repeat",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Has a comment?",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Has a comment?": {
-      "main": [
-        [
-          {
-            "node": "Prepare AI request",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Check AI answer",
             "type": "main",
             "index": 0
           }
@@ -799,25 +831,7 @@
       "main": [
         [
           {
-            "node": "Row already written?",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Row already written?": {
-      "main": [
-        [
-          {
-            "node": "Build message",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Build row",
+            "node": "Save attempt",
             "type": "main",
             "index": 0
           }
@@ -843,6 +857,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Next step",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -850,7 +871,7 @@
       "main": [
         [
           {
-            "node": "Build message",
+            "node": "Next step",
             "type": "main",
             "index": 0
           }
@@ -876,6 +897,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Next step",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -883,7 +911,7 @@
       "main": [
         [
           {
-            "node": "Acknowledge",
+            "node": "Next step",
             "type": "main",
             "index": 0
           }
@@ -895,6 +923,118 @@
         [
           {
             "node": "Check AI answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ensure delivery table": {
+      "main": [
+        [
+          {
+            "node": "Find delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find delivery": {
+      "main": [
+        [
+          {
+            "node": "Already done?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Already done?": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge repeat",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ask the AI?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask the AI?": {
+      "main": [
+        [
+          {
+            "node": "Prepare AI request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check AI answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save attempt": {
+      "main": [
+        [
+          {
+            "node": "Next step",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Next step": {
+      "main": [
+        [
+          {
+            "node": "Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route": {
+      "main": [
+        [
+          {
+            "node": "Build row",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ask for a retry",
             "type": "main",
             "index": 0
           }

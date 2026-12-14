@@ -27,10 +27,14 @@ flowchart TB
         check -->|yes| seen{event already<br/>handled?}
         seen -->|yes| ok[200]
         seen -->|no, has a comment| ai[Claude: type,<br/>wishes, draft]
-        seen -->|no comment| row
-        ai -->|answer or failure| row[Google Sheets row]
-        row --> tg[Telegram message<br/>to the owner]
-        tg --> ok
+        seen -->|no comment| left{what is<br/>still missing?}
+        ai -->|answer or failure| left
+        left --> row[Google Sheets row]
+        left --> tg[Telegram message<br/>to the owner]
+        row -->|written or failed| both{both done?}
+        tg -->|sent or failed| both
+        both -->|yes| ok
+        both -->|no| retry[500: send it<br/>again later]
     end
 ```
 
@@ -40,7 +44,9 @@ flowchart TB
 - **Once per event.** Ids of handled events are kept in an n8n data table, on the
   same volume as the rest of n8n's data. An event is `recorded` after its row is
   written and `notified` after the message is sent, and n8n answers 2xx only
-  then. A retry continues from where the previous attempt stopped.
+  when it is both. A retry does only what is missing.
+- **The row and the message do not wait for each other.** With Google down the
+  owner still gets the message, which then says that the row will follow.
 - **AI.** Claude gets the service and the comment, never the name or the phone.
   The comment is passed as data, apart from the instructions. The answer has to
   match a JSON schema, which is checked again in the workflow, and a draft with a
@@ -204,13 +210,13 @@ docker exec -i booking-api-postgres-1 pg_restore -U root -d booking --clean --if
 
 | What | What happens |
 |---|---|
-| n8n is down or starting | The event waits in booking-api's outbox and is retried with growing pauses for 4 to 9 hours |
-| Google Sheets fails | No message yet, n8n answers 5xx, the retry starts over. If the row was written after all, it is found by its event id and updated |
-| Telegram fails | n8n answers 5xx; the retry sends the message without writing the row again |
-| Claude fails, is slower than 10 seconds, declines or answers off the schema | The row and the message go out without a draft, and the message says so |
-| n8n is slower than the 15 seconds booking-api waits | booking-api sends the event again; that waits for the first run and then finds the event handled |
-| A service hangs | The run is stopped after a minute, and the next one starts |
-| All retries are used up | The event stays in booking-api's `outbox` table as `failed`. Its README shows how to send it again |
+| n8n is down or starting | The event waits in booking-api's outbox and is retried with growing pauses for about 3 days |
+| Google Sheets fails, or its tab or a column was renamed | The message goes out with a note that the row is still missing. n8n answers 5xx, and retries write only the row. If it was written after all, it is found by its event id and updated |
+| Telegram fails | The row is written, n8n answers 5xx, and retries only send the message |
+| Claude fails, is slower than 10 seconds, declines or answers off the schema | The row and the message go out without a draft, and the message says so. The model is asked at most 3 times per event, however many retries there are |
+| n8n is slower than the 30 seconds booking-api waits | booking-api sends the event again; that waits for the first run and then finds the event handled |
+| A service hangs | The run is stopped after a minute, and the next one starts. A run that was cut off had tried the row first, so its retry starts with the message |
+| All retries are used up | The event stays in booking-api's `outbox` table as `failed`. `GET /webhook/status` there shows the count, `POST /webhook/retry` sends them again |
 
 ### Why there is a gate
 
@@ -248,8 +254,8 @@ not how good the drafts are. That takes real keys: see step 6 above.
   remove it.** What limits the damage is that the model has no tools, knows
   nothing about other clients, and its text reaches only the owner.
 - **Personal data** stays in n8n's executions for a week and in the spreadsheet
-  until you delete it. The table of handled events has only ids, and is never
-  cleaned.
+  until you delete it. The table of handled events has only ids, the type
+  of the comment and what was done, and is never cleaned.
 - **New bookings only.** A visit cancelled or moved later does not change the row.
 - n8n listens on 127.0.0.1. To receive webhooks from another machine it needs a
   reverse proxy with HTTPS.

@@ -17,6 +17,9 @@ const fresh = () => ({
   aiRequests: [],
 });
 let state = fresh();
+// Requests a service in the mode 'hang' has not answered. The next /control or
+// /reset cuts them off.
+let hanging = [];
 
 const readBody = async (req) => {
   const chunks = [];
@@ -29,7 +32,7 @@ const send = (res, status, body) => {
 };
 
 function sheets(req, res, url, body) {
-  if (state.mode.sheets === 'hang') return undefined;
+  if (state.mode.sheets === 'hang') return hanging.push(res);
   if (state.mode.sheets !== 'ok') return send(res, 503, { error: { code: 503, message: 'stub: unavailable' } });
   const path = decodeURIComponent(url.pathname);
   const option = url.searchParams.get('valueInputOption') ?? body?.valueInputOption;
@@ -63,6 +66,7 @@ function writeCells(range, values) {
 
 // Refuses what Telegram's HTML mode refuses: unknown tags and bare < or &.
 function telegram(req, res, url, body) {
+  if (state.mode.telegram === 'hang') return hanging.push(res);
   if (state.mode.telegram !== 'ok') return send(res, 502, { ok: false, description: 'stub: bad gateway' });
   const bare = body.text.replace(/<\/?(b|i|u|s|code|pre|blockquote)>/g, '').replace(/&(amp|lt|gt|quot);/g, '');
   if (body.parse_mode !== 'HTML' || /[<>&]/.test(bare)) {
@@ -105,6 +109,7 @@ https.createServer(tls, async (req, res) => {
 http.createServer(async (req, res) => {
   const raw = await readBody(req);
   if (req.url === '/state') return send(res, 200, state);
+  for (const held of hanging.splice(0)) held.destroy();
   if (req.url === '/reset') state = fresh();
   if (req.url === '/control') {
     const { answer, rows, ...mode } = JSON.parse(raw);

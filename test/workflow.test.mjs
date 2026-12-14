@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { before, beforeEach, describe, test } from 'node:test';
-import { control, deliver, knock, makeEvent, reset, sign, state, table, webhookReady } from './lib.mjs';
+import { control, deliver, knock, makeEvent, pause, reset, sign, state, table, webhookReady } from './lib.mjs';
 
 before(webhookReady);
 beforeEach(reset);
@@ -159,14 +159,80 @@ describe('the same event again', () => {
     assert.equal(got.messages.length, 1);
   });
 
-  test('is handled in full after Google Sheets failed', async () => {
+  test('only writes the row after Google Sheets failed: the owner was told at once', async () => {
     const event = makeEvent('question');
     await control({ sheets: 'down' });
     assert.ok((await deliver(event)).status >= 500);
-    assert.equal((await state()).messages.length, 0, 'no message before the row is written');
+    const [message] = (await state()).messages;
+    assert.match(message.text, /Салонът ще провери/);
+    assert.match(message.text, /Редът в таблицата още не е записан/);
 
     await control({ sheets: 'ok' });
     assert.deepEqual(await deliver(event), { status: 200, answer: { status: 'processed' } });
+    assert.deepEqual(await deliver(event), { status: 200, answer: { status: 'duplicate' } });
+    const got = await state();
+    assert.equal(table(got).length, 1);
+    assert.equal(table(got)[0]['Тип'], 'Въпрос', 'remembered from the first attempt');
+    assert.equal(got.messages.length, 1);
+    assert.equal(got.aiRequests.length, 1, 'no draft is needed for the row');
+  });
+
+  test('does both after both failed', async () => {
+    const event = makeEvent('question');
+    await control({ sheets: 'down', telegram: 'down' });
+    assert.ok((await deliver(event)).status >= 500);
+    assert.ok((await deliver(event)).status >= 500);
+
+    await control({ sheets: 'ok', telegram: 'ok' });
+    assert.deepEqual(await deliver(event), { status: 200, answer: { status: 'processed' } });
+    const got = await state();
+    assert.equal(table(got).length, 1);
+    assert.equal(got.messages.length, 1);
+  });
+
+  test('does not ask the AI more than three times', async () => {
+    const event = makeEvent('question');
+    await control({ telegram: 'down' });
+    for (let i = 0; i < 5; i++) assert.ok((await deliver(event)).status >= 500);
+    assert.equal((await state()).aiRequests.length, 3);
+
+    await control({ telegram: 'ok' });
+    assert.equal((await deliver(event)).status, 200);
+    const got = await state();
+    assert.equal(got.aiRequests.length, 3);
+    assert.match(got.messages[0].text, /Няма чернова/);
+    assert.match(got.messages[0].text, /Тип:<\/b> Въпрос/);
+    assert.doesNotMatch(got.messages[0].text, /Редът/);
+  });
+
+  // The slow one: the first run lasts until n8n stops it after a minute.
+  test('tells the owner even if Google Sheets hangs', { timeout: 120_000 }, async () => {
+    const event = makeEvent('question');
+    await control({ sheets: 'hang' });
+    assert.ok((await deliver(event)).status >= 500);
+    assert.equal((await state()).messages.length, 0);
+
+    const second = deliver(event);
+    while ((await state()).messages.length === 0) await pause(100);
+    await control({ sheets: 'ok' }); // cuts the hanging request off
+    assert.ok((await second).status >= 500);
+
+    assert.equal((await deliver(event)).status, 200);
+    const got = await state();
+    assert.equal(table(got).length, 1);
+    assert.equal(got.messages.length, 1);
+  });
+
+  test('has its row even if Telegram hangs', { timeout: 60_000 }, async () => {
+    const event = makeEvent('question');
+    await control({ telegram: 'hang' });
+    const first = deliver(event);
+    while (table(await state()).length === 0) await pause(100);
+    await pause(1000); // the message is on its way
+    await control({ telegram: 'ok' });
+    assert.ok((await first).status >= 500);
+
+    assert.equal((await deliver(event)).status, 200);
     const got = await state();
     assert.equal(table(got).length, 1);
     assert.equal(got.messages.length, 1);
@@ -235,7 +301,7 @@ describe('the AI', () => {
       await control({ ai: mode });
       const started = Date.now();
       assert.equal((await deliver(makeEvent('question'))).status, 200);
-      assert.ok(Date.now() - started < 14_000, 'booking-api waits 15 seconds');
+      assert.ok(Date.now() - started < 25_000, 'booking-api waits 30 seconds');
       const got = await state();
       assert.equal(table(got)[0]['Тип'], 'Неопределен');
       assert.match(got.messages[0].text, /Няма чернова/);
