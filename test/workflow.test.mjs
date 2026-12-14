@@ -121,6 +121,16 @@ describe('a new booking', () => {
     assert.ok(text.includes('<pre>Ако &lt;x&gt; &amp; y</pre>'), text);
   });
 
+  test('does not let the client put a link into the message', async () => {
+    const link = 'http://example.com';
+    await control({ answer: { type: 'other', wishes: link, draft: 'Здравейте!' } });
+    await deliver(makeEvent('booking', { client_name: link, comment: link }));
+    const { text } = (await state()).messages[0];
+    // Telegram makes no links inside <code>.
+    assert.equal(text.split(`<code>${link}</code>`).length - 1, 3);
+    assert.ok(!text.replace(/<code>.*?<\/code>/gs, '').includes(link), text);
+  });
+
   test('with the longest comment and draft still fits into a message', async () => {
     await control({ answer: { type: 'other', wishes: 'ж'.repeat(500), draft: 'ш'.repeat(1500) } });
     assert.equal((await deliver(makeEvent('booking', { comment: '<'.repeat(500) }))).status, 200);
