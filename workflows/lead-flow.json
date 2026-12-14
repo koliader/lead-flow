@@ -62,7 +62,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "const { timingSafeEqual } = require('crypto');\n\n// booking-api signs every attempt anew, so even a late retry is fresh here.\nconst MAX_AGE_SECONDS = 5 * 60;\n\nconst { body, timestamp, signature, expected } = $input.first().json;\nconst refuse = (status, error) => [{ json: { accepted: false, status, error } }];\n\nconst given = Buffer.from(signature);\nconst wanted = Buffer.from(expected);\n// timingSafeEqual needs equal lengths; the length of a hex digest is no secret.\nif (given.length !== wanted.length || !timingSafeEqual(given, wanted)) {\n  return refuse(401, 'invalid signature');\n}\nconst age = Math.abs(Date.now() / 1000 - Number(timestamp));\nif (!(age <= MAX_AGE_SECONDS)) {\n  return refuse(401, 'timestamp is too old or in the future');\n}\n\n// Signed, so this comes from booking-api. The check is for a version of it\n// that this workflow does not know.\nlet event;\ntry {\n  event = JSON.parse(body);\n} catch {\n  return refuse(422, 'body is not JSON');\n}\nif (event?.type !== 'booking.created' || !event.id || !event.data) {\n  return refuse(422, 'unsupported event');\n}\nreturn [{ json: { accepted: true, event } }];"
+        "jsCode": "const { timingSafeEqual } = require('crypto');\n\nconst TYPES = ['created', 'confirmed', 'cancelled', 'reopened', 'rescheduled'].map((name) => `booking.${name}`);\nconst STATUSES = ['new', 'confirmed', 'cancelled'];\n\n// booking-api signs every attempt anew, so even a late retry is fresh here.\nconst MAX_AGE_SECONDS = 5 * 60;\n\nconst { body, timestamp, signature, expected } = $input.first().json;\nconst refuse = (status, error) => [{ json: { accepted: false, status, error } }];\n\nconst given = Buffer.from(signature);\nconst wanted = Buffer.from(expected);\n// timingSafeEqual needs equal lengths; the length of a hex digest is no secret.\nif (given.length !== wanted.length || !timingSafeEqual(given, wanted)) {\n  return refuse(401, 'invalid signature');\n}\nconst age = Math.abs(Date.now() / 1000 - Number(timestamp));\nif (!(age <= MAX_AGE_SECONDS)) {\n  return refuse(401, 'timestamp is too old or in the future');\n}\n\n// Signed, so this comes from booking-api. The check is for a version of it\n// that this workflow does not know.\nlet event;\ntry {\n  event = JSON.parse(body);\n} catch {\n  return refuse(422, 'body is not JSON');\n}\n// Before bookings could be changed, events had neither field.\nconst data = { status: 'new', version: 1, ...event?.data };\nif (!TYPES.includes(event?.type) || !event.id || !data.booking_id\n  || !STATUSES.includes(data.status) || !Number.isInteger(data.version)) {\n  return refuse(422, 'unsupported event');\n}\n\n// The owner confirms bookings, and takes that back, without being told about it.\nconst announce = event.type !== 'booking.confirmed'\n  && !(event.type === 'booking.reopened' && data.previous?.status !== 'cancelled');\nreturn [{ json: { accepted: true, announce, event: { ...event, data } } }];"
       }
     },
     {
@@ -210,7 +210,7 @@
           "conditions": [
             {
               "id": "condition",
-              "leftValue": "={{ $json.recorded === true && $json.notified === true }}",
+              "leftValue": "={{ $json.recorded === true && ($json.notified === true || !$('Verify signature').first().json.announce) }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -247,7 +247,7 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.4,
       "position": [
-        1760,
+        2420,
         0
       ],
       "parameters": {
@@ -261,7 +261,7 @@
           "conditions": [
             {
               "id": "condition",
-              "leftValue": "={{ $('Verify signature').first().json.event.data.comment.trim() !== '' && $json.notified !== true && ($json.attempts ?? 0) < 3 }}",
+              "leftValue": "={{ $('Verify signature').first().json.event.type === 'booking.created' && $('Verify signature').first().json.event.data.comment.trim() !== '' && $('Find delivery').first().json.notified !== true && ($('Find delivery').first().json.attempts ?? 0) < 3 }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -281,7 +281,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1980,
+        2640,
         -120
       ],
       "parameters": {
@@ -294,7 +294,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.5,
       "position": [
-        2200,
+        2860,
         -120
       ],
       "parameters": {
@@ -327,11 +327,11 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2640,
+        3300,
         0
       ],
       "parameters": {
-        "jsCode": "// Three ways in: the model was not asked, an answer, or an error in place of one.\n// Whatever is wrong with the answer, the owner is still told about the booking,\n// only without a draft.\nconst comment = $('Verify signature').first().json.event.data.comment.trim();\nconst TYPES = {\n  booking: 'Обикновен час',\n  question: 'Въпрос',\n  reschedule_or_cancel: 'Промяна или отказ',\n  other: 'Друго',\n};\n// What an earlier attempt learned, for the row when the model has no answer now.\nconst UNKNOWN = $('Find delivery').first().json.type || 'Неопределен';\nconst result = (type, wishes, draft, problem) => [{ json: { type, wishes, draft, problem } }];\n\nif (comment === '') {\n  return result(TYPES.booking, '', '', '');\n}\n\n// The message has been sent, or the model was asked often enough: a retry every\n// half an hour for days should not call it each time.\nif (!$('Prepare AI request').isExecuted) {\n  return result(UNKNOWN, '', '', 'AI вече беше питан няколко пъти');\n}\n\nconst { text, finished } = $input.first().json;\nlet answer;\ntry {\n  answer = JSON.parse(text);\n} catch {\n  return result(UNKNOWN, '', '', 'AI не отговори');\n}\n\n// The API is asked for this schema; a cut-off or refused answer ignores it.\nconst isText = (value, max) => typeof value === 'string' && value.length <= max;\nconst valid = finished\n  && Object.keys(answer ?? {}).sort().join() === 'draft,type,wishes'\n  && Object.hasOwn(TYPES, answer.type)\n  && isText(answer.wishes, 500)\n  && isText(answer.draft, 1500) && answer.draft.trim() !== '';\nif (!valid) {\n  return result(UNKNOWN, '', '', 'AI върна невалиден отговор');\n}\n\n// A price, a time or a phone number is made of digits. One the client did not\n// write is one the model made up, and a link has no business in a draft.\nconst known = new Set(comment.match(/\\d+/g) ?? []);\nconst invented = (answer.draft.match(/\\d+/g) ?? []).some((number) => !known.has(number));\nif (invented || /https?:|www\\.|t\\.me/i.test(answer.draft)) {\n  return result(TYPES[answer.type], answer.wishes, '', 'черновата съдържаше непроверени числа или връзка');\n}\nreturn result(TYPES[answer.type], answer.wishes, answer.draft.trim(), '');"
+        "jsCode": "// Three ways in: the model was not asked, an answer, or an error in place of one.\n// Whatever is wrong with the answer, the owner is still told about the booking,\n// only without a draft.\nconst { event } = $('Verify signature').first().json;\nconst comment = event.data.comment.trim();\nconst TYPES = {\n  booking: 'Обикновен час',\n  question: 'Въпрос',\n  reschedule_or_cancel: 'Промяна или отказ',\n  other: 'Друго',\n};\n// What an earlier attempt learned, for the row when the model has no answer now.\nconst UNKNOWN = $('Find delivery').first().json.type || 'Неопределен';\nconst result = (type, wishes, draft, problem) => [{ json: { type, wishes, draft, problem } }];\n\n// Only a new booking is classified. A change leaves the type in the row alone.\nif (event.type !== 'booking.created') {\n  return result('', '', '', '');\n}\nif (comment === '') {\n  return result(TYPES.booking, '', '', '');\n}\n\n// The message has been sent, or the model was asked often enough: a retry every\n// half an hour for days should not call it each time.\nif (!$('Prepare AI request').isExecuted) {\n  return result(UNKNOWN, '', '', 'AI вече беше питан няколко пъти');\n}\n\nconst { text, finished } = $input.first().json;\nlet answer;\ntry {\n  answer = JSON.parse(text);\n} catch {\n  return result(UNKNOWN, '', '', 'AI не отговори');\n}\n\n// The API is asked for this schema; a cut-off or refused answer ignores it.\nconst isText = (value, max) => typeof value === 'string' && value.length <= max;\nconst valid = finished\n  && Object.keys(answer ?? {}).sort().join() === 'draft,type,wishes'\n  && Object.hasOwn(TYPES, answer.type)\n  && isText(answer.wishes, 500)\n  && isText(answer.draft, 1500) && answer.draft.trim() !== '';\nif (!valid) {\n  return result(UNKNOWN, '', '', 'AI върна невалиден отговор');\n}\n\n// A price, a time or a phone number is made of digits. One the client did not\n// write is one the model made up, and a link has no business in a draft.\nconst known = new Set(comment.match(/\\d+/g) ?? []);\nconst invented = (answer.draft.match(/\\d+/g) ?? []).some((number) => !known.has(number));\nif (invented || /https?:|www\\.|t\\.me/i.test(answer.draft)) {\n  return result(TYPES[answer.type], answer.wishes, '', 'черновата съдържаше непроверени числа или връзка');\n}\nreturn result(TYPES[answer.type], answer.wishes, answer.draft.trim(), '');"
       }
     },
     {
@@ -340,7 +340,7 @@
       "type": "n8n-nodes-base.switch",
       "typeVersion": 3.5,
       "position": [
-        3300,
+        3960,
         0
       ],
       "parameters": {
@@ -355,11 +355,11 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3540,
+        4200,
         -160
       ],
       "parameters": {
-        "jsCode": "// The keys are the column headers; the Sheets node writes them into an empty\n// sheet and matches them in one that has them.\nconst { id, data } = $('Verify signature').first().json.event;\nconst startsAt = DateTime.fromISO(data.starts_at).setZone(data.timezone);\n\nreturn [{\n  json: {\n    'Дата и час': startsAt.toFormat('yyyy-MM-dd HH:mm'),\n    'Клиент': data.client_name,\n    'Телефон': data.phone,\n    'Услуга': data.service,\n    'Майстор': data.master,\n    'Коментар': data.comment,\n    'Тип': $('Check AI answer').first().json.type,\n    'Статус': 'Нова',\n    'ID на събитието': id,\n  },\n}];"
+        "jsCode": "// The keys are the column headers; the Sheets node writes them into an empty\n// sheet and matches them in one that has them. The row is found by the booking,\n// so every change of it ends up in the same one.\nconst STATUSES = { new: 'Нова', confirmed: 'Потвърдена', cancelled: 'Отменена' };\nconst { id, type, data } = $('Verify signature').first().json.event;\nconst startsAt = DateTime.fromISO(data.starts_at).setZone(data.timezone);\n\nreturn [{\n  json: {\n    'Дата и час': startsAt.toFormat('yyyy-MM-dd HH:mm'),\n    'Клиент': data.client_name,\n    'Телефон': data.phone,\n    'Услуга': data.service,\n    'Майстор': data.master,\n    'Коментар': data.comment,\n    // null leaves the cell as it is.\n    'Тип': type === 'booking.created' ? $('Check AI answer').first().json.type : null,\n    'Статус': STATUSES[data.status],\n    'ID на събитието': id,\n    'ID на резервацията': data.booking_id,\n  },\n}];"
       }
     },
     {
@@ -368,7 +368,7 @@
       "type": "n8n-nodes-base.googleSheets",
       "typeVersion": 4.7,
       "position": [
-        3760,
+        4420,
         -160
       ],
       "parameters": {
@@ -389,7 +389,7 @@
           "mappingMode": "autoMapInputData",
           "value": {},
           "matchingColumns": [
-            "ID на събитието"
+            "ID на резервацията"
           ],
           "schema": [],
           "attemptToConvertTypes": false,
@@ -408,7 +408,7 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        3980,
+        4860,
         -160
       ],
       "parameters": {
@@ -466,11 +466,11 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3540,
+        4200,
         40
       ],
       "parameters": {
-        "jsCode": "const { data } = $('Verify signature').first().json.event;\nconst { type, wishes, draft, problem } = $('Check AI answer').first().json;\nconst startsAt = DateTime.fromISO(data.starts_at).setZone(data.timezone).setLocale('bg');\n\n// Telegram's HTML mode needs exactly these three escaped.\nconst esc = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n\nconst line = (label, value) => `<b>${label}:</b> ${value}`;\n// Telegram turns addresses and @names into links. An invisible word joiner after\n// each dot and @ keeps a stranger's text from containing any.\nconst untrusted = (text) => esc(text.replace(/[.@](?=\\S)/g, '$&\\u2060'));\n\nconst lines = [\n  `<b>Нов час: ${esc(data.service)}</b>`,\n  line('Майстор', esc(data.master)),\n  line('Кога', startsAt.toFormat('cccc, dd.MM.yyyy, HH:mm')),\n  line('Клиент', untrusted(data.client_name)),\n  line('Телефон', esc(data.phone)),\n];\nif (data.comment.trim() !== '') {\n  lines.push(line('Коментар', untrusted(data.comment)), line('Тип', esc(type)));\n}\nif (wishes !== '') {\n  lines.push(line('Пожелания', untrusted(wishes)));\n}\nif (draft !== '') {\n  lines.push('', '<b>Чернова от AI. Проверете я, преди да я изпратите:</b>', `<pre>${esc(draft)}</pre>`);\n}\nif (problem !== '') {\n  lines.push('', `Няма чернова: ${esc(problem)}.`);\n}\nif (!$('Next step').first().json.recorded) {\n  lines.push('', 'Редът в таблицата още не е записан. Ще бъде добавен автоматично.');\n}\nreturn [{ json: { text: lines.join('\\n') } }];"
+        "jsCode": "const TITLES = {\n  'booking.created': 'Нов час',\n  'booking.cancelled': 'Отменен час',\n  'booking.reopened': 'Възстановен час',\n  'booking.rescheduled': 'Преместен час',\n};\nconst { type: eventType, data } = $('Verify signature').first().json.event;\nconst { type, wishes, draft, problem } = $('Check AI answer').first().json;\nconst isNew = eventType === 'booking.created';\nconst when = (time) => DateTime.fromISO(time).setZone(data.timezone).setLocale('bg').toFormat('cccc, dd.MM.yyyy, HH:mm');\n// What a moved booking had before. Only what changed is shown as a change.\nconst before = eventType === 'booking.rescheduled' ? data.previous : undefined;\nconst change = (from, to) => (from === undefined || from === to ? to : `${from} → ${to}`);\n\n// Telegram's HTML mode needs exactly these three escaped.\nconst esc = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n\nconst line = (label, value) => `<b>${label}:</b> ${value}`;\n// Telegram turns addresses and @names into links. An invisible word joiner after\n// each dot and @ keeps a stranger's text from containing any.\nconst untrusted = (text) => esc(text.replace(/[.@](?=\\S)/g, '$&\\u2060'));\n\nconst lines = [\n  `<b>${TITLES[eventType]}: ${esc(data.service)}</b>`,\n  line('Майстор', esc(change(before?.master, data.master))),\n  line('Кога', change(before && when(before.starts_at), when(data.starts_at))),\n  line('Клиент', untrusted(data.client_name)),\n  line('Телефон', esc(data.phone)),\n];\nif (isNew && data.comment.trim() !== '') {\n  lines.push(line('Коментар', untrusted(data.comment)), line('Тип', esc(type)));\n}\nif (wishes !== '') {\n  lines.push(line('Пожелания', untrusted(wishes)));\n}\nif (draft !== '') {\n  lines.push('', '<b>Чернова от AI. Проверете я, преди да я изпратите:</b>', `<pre>${esc(draft)}</pre>`);\n}\nif (problem !== '') {\n  lines.push('', `Няма чернова: ${esc(problem)}.`);\n}\nif (!$('Next step').first().json.recorded) {\n  lines.push('', isNew\n    ? 'Редът в таблицата още не е записан. Ще бъде добавен автоматично.'\n    : 'Редът в таблицата още не е обновен. Ще бъде обновен автоматично.');\n}\nreturn [{ json: { text: lines.join('\\n') } }];"
       }
     },
     {
@@ -479,7 +479,7 @@
       "type": "n8n-nodes-base.telegram",
       "typeVersion": 1.2,
       "position": [
-        3760,
+        4420,
         40
       ],
       "parameters": {
@@ -500,7 +500,7 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        3980,
+        4640,
         40
       ],
       "parameters": {
@@ -558,7 +558,7 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.5,
       "position": [
-        3540,
+        4200,
         220
       ],
       "parameters": {
@@ -595,8 +595,8 @@
         -240
       ],
       "parameters": {
-        "content": "## 2. Every event once\nThe data table `lead_flow_deliveries` survives a restart. For each event it has whether the row is `recorded` and the owner `notified`. A repeat does only what is missing.",
-        "width": 820,
+        "content": "## 2. Every event once, the newest change wins\nThe data tables survive a restart. `lead_flow_deliveries` has, for each event, whether the row is `recorded` and the owner `notified`: a repeat does only what is missing. `lead_flow_bookings` has, for each booking, the last `version` in the sheet and the last one `announced`: an event older than that came late and is answered `stale`.",
+        "width": 1480,
         "height": 620,
         "color": 7
       }
@@ -607,11 +607,11 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        1940,
+        2600,
         -240
       ],
       "parameters": {
-        "content": "## 3. AI, if there is a comment\nGets the service and the comment, nothing else. If it fails, the rest goes on without a draft. Asked at most 3 times per event.",
+        "content": "## 3. AI, if a new booking has a comment\nGets the service and the comment, nothing else. If it fails, the rest goes on without a draft. Asked at most 3 times per event.",
         "width": 860,
         "height": 620,
         "color": 7
@@ -623,12 +623,12 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        2840,
+        3500,
         -320
       ],
       "parameters": {
         "content": "## 4. Row and message, each on its own\nIf one fails, the other still goes out. 2xx only when both are done; otherwise the run fails, and booking-api sends the event again later. Nothing is sent to the client.",
-        "width": 1380,
+        "width": 1600,
         "height": 720,
         "color": 7
       }
@@ -639,7 +639,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2420,
+        3080,
         -120
       ],
       "parameters": {
@@ -652,7 +652,7 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        2860,
+        3520,
         0
       ],
       "parameters": {
@@ -720,11 +720,11 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3080,
+        3740,
         0
       ],
       "parameters": {
-        "jsCode": "// The row and the message do not wait for each other: each is tried once per\n// attempt, and what failed is left for the next attempt. This node comes back\n// after each of them and picks an output of Route: 0 row, 1 message, 2 done,\n// 3 something is missing.\nconst before = $('Find delivery').first().json;\nconst recorded = before.recorded === true || $('Mark as recorded').isExecuted;\nconst notified = before.notified === true || $('Mark as notified').isExecuted;\nconst rowLeft = !recorded && !$('Build row').isExecuted;\nconst messageLeft = !notified && !$('Build message').isExecuted;\n\n// A service that hangs ends the whole run, and with it whatever came after. So\n// the row goes first only once: from the second attempt on, the message does.\nconst firstAttempt = (before.attempts ?? 0) === 0;\n\nlet step = recorded && notified ? 2 : 3;\nif (rowLeft && (firstAttempt || !messageLeft)) step = 0;\nelse if (messageLeft) step = 1;\n\nreturn [{ json: { step, recorded, notified } }];"
+        "jsCode": "// The row and the message do not wait for each other: each is tried once per\n// attempt, and what failed is left for the next attempt. This node comes back\n// after each of them and picks an output of Route: 0 row, 1 message, 2 done,\n// 3 something is missing.\nconst { event, announce } = $('Verify signature').first().json;\nconst before = $('Find delivery').first().json;\n// A later change may have been announced while its row could not be written. The\n// owner who knows that a visit is cancelled must not hear now that it is booked.\nconst outdated = ($('Find booking').first().json.announced ?? 0) > event.data.version;\nconst recorded = before.recorded === true || $('Mark as recorded').isExecuted;\nconst notified = !announce || outdated || before.notified === true || $('Mark as notified').isExecuted;\nconst rowLeft = !recorded && !$('Build row').isExecuted;\nconst messageLeft = !notified && !$('Build message').isExecuted;\n\n// A service that hangs ends the whole run, and with it whatever came after. So\n// the row goes first only once: from the second attempt on, the message does.\nconst firstAttempt = (before.attempts ?? 0) === 0;\n\nlet step = recorded && notified ? 2 : 3;\nif (rowLeft && (firstAttempt || !messageLeft)) step = 0;\nelse if (messageLeft) step = 1;\n\nreturn [{ json: { step, recorded, notified } }];"
       }
     },
     {
@@ -733,12 +733,245 @@
       "type": "n8n-nodes-base.stopAndError",
       "typeVersion": 1,
       "position": [
-        3760,
+        4420,
         220
       ],
       "parameters": {
         "errorType": "errorMessage",
         "errorMessage": "={{ 'Left for the next attempt: ' + [$json.recorded ? '' : 'the row', $json.notified ? '' : 'the message'].filter(Boolean).join(' and ') }}"
+      }
+    },
+    {
+      "id": "lead-flow-31",
+      "name": "Ensure booking table",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "lead_flow_bookings",
+        "columns": {
+          "column": [
+            {
+              "name": "booking_id",
+              "type": "string"
+            },
+            {
+              "name": "version",
+              "type": "number"
+            },
+            {
+              "name": "announced",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      }
+    },
+    {
+      "id": "lead-flow-32",
+      "name": "Find booking",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "lead_flow_bookings"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "booking_id",
+              "condition": "eq",
+              "keyValue": "={{ $('Verify signature').first().json.event.data.booking_id }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "lead-flow-33",
+      "name": "Out of date?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        2200,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "condition",
+              "leftValue": "={{ ($json.version ?? 0) > $('Verify signature').first().json.event.data.version }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "lead-flow-34",
+      "name": "Acknowledge stale",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2420,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: \"stale\" } }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "lead-flow-35",
+      "name": "Save version",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        4640,
+        -160
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "lead_flow_bookings"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "booking_id",
+              "condition": "eq",
+              "keyValue": "={{ $('Verify signature').first().json.event.data.booking_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "booking_id": "={{ $('Verify signature').first().json.event.data.booking_id }}",
+            "version": "={{ $('Verify signature').first().json.event.data.version }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "booking_id",
+              "displayName": "booking_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "lead-flow-36",
+      "name": "Save announcement",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        4860,
+        40
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "lead_flow_bookings"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "booking_id",
+              "condition": "eq",
+              "keyValue": "={{ $('Verify signature').first().json.event.data.booking_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "booking_id": "={{ $('Verify signature').first().json.event.data.booking_id }}",
+            "announced": "={{ $('Verify signature').first().json.event.data.version }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "booking_id",
+              "displayName": "booking_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "announced",
+              "displayName": "announced",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
       }
     }
   ],
@@ -853,7 +1086,7 @@
       "main": [
         [
           {
-            "node": "Mark as recorded",
+            "node": "Save version",
             "type": "main",
             "index": 0
           }
@@ -911,7 +1144,7 @@
       "main": [
         [
           {
-            "node": "Next step",
+            "node": "Save announcement",
             "type": "main",
             "index": 0
           }
@@ -962,7 +1195,7 @@
         ],
         [
           {
-            "node": "Ask the AI?",
+            "node": "Ensure booking table",
             "type": "main",
             "index": 0
           }
@@ -1035,6 +1268,68 @@
         [
           {
             "node": "Ask for a retry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ensure booking table": {
+      "main": [
+        [
+          {
+            "node": "Find booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find booking": {
+      "main": [
+        [
+          {
+            "node": "Out of date?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Out of date?": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge stale",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ask the AI?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save version": {
+      "main": [
+        [
+          {
+            "node": "Mark as recorded",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save announcement": {
+      "main": [
+        [
+          {
+            "node": "Next step",
             "type": "main",
             "index": 0
           }

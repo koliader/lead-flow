@@ -2,7 +2,8 @@
 
 A client books a visit on a salon's site. A few seconds later the booking is a
 row in the owner's Google Sheet, and the owner has a Telegram message with the
-details and, if the client left a comment, a draft reply to check and send.
+details and, if the client left a comment, a draft reply to check and send. When
+the booking is moved, confirmed or cancelled, the same row changes.
 
 It is an [n8n](https://n8n.io) workflow fed by signed webhooks from
 [booking-api](https://github.com/koliader/booking-api). The problem it solves is
@@ -26,8 +27,10 @@ flowchart TB
         check -->|no| refuse[401]
         check -->|yes| seen{event already<br/>handled?}
         seen -->|yes| ok[200]
-        seen -->|no, has a comment| ai[Claude: type,<br/>wishes, draft]
-        seen -->|no comment| left{what is<br/>still missing?}
+        seen -->|no| late{older than what<br/>the row shows?}
+        late -->|yes| ok
+        late -->|"no, new booking<br/>with a comment"| ai[Claude: type,<br/>wishes, draft]
+        late -->|no, anything else| left{what is<br/>still missing?}
         ai -->|answer or failure| left
         left --> row[Google Sheets row]
         left --> tg[Telegram message<br/>to the owner]
@@ -47,6 +50,11 @@ flowchart TB
   when it is both. A retry does only what is missing.
 - **The row and the message do not wait for each other.** With Google down the
   owner still gets the message, which then says that the row will follow.
+- **One booking, one row.** The row is found by the booking's id, so a change
+  updates it. Every event has the whole booking and its `version`. Events may
+  arrive in any order; one with a lower version than the row already shows is
+  answered `{"status":"stale"}` and changes nothing. So a booking cancelled while
+  n8n was down does not come back as new.
 - **AI.** Claude gets the service and the comment, never the name or the phone.
   The comment is passed as data, apart from the instructions. The answer has to
   match a JSON schema, which is checked again in the workflow, and a draft with a
@@ -71,6 +79,29 @@ The message, with an answer made up for the tests:
 
 Чернова от AI. Проверете я, преди да я изпратите:
 Здравейте! Салонът ще провери и ще Ви отговори.
+```
+
+### What each event does
+
+| Event | `Статус` in the row | Message to the owner |
+|---|---|---|
+| `booking.created` | `Нова` | Нов час, with the draft |
+| `booking.confirmed` | `Потвърдена` | none: the owner did it |
+| `booking.cancelled` | `Отменена` | Отменен час |
+| `booking.rescheduled` | as it was; date and `Майстор` change | Преместен час, old time → new |
+| `booking.reopened` | `Нова` | Възстановен час; none if it was only confirmed before |
+
+A change does not touch `Тип`, which is about the comment on the new booking, nor
+the columns you added. The other columns listed below are written anew each time,
+so keep notes in columns of your own. A booking that has no row gets one. The AI
+is not asked about changes.
+
+```text
+Преместен час: Дамско подстригване
+Майстор: Мария → Елена
+Кога: вторник, 12.01.2027, 10:00 → сряда, 13.01.2027, 15:30
+Клиент: Ивана Примерова
+Телефон: +359 88 000 0001
 ```
 
 ## Setup
@@ -123,7 +154,21 @@ put `WEBHOOK_SECRET` from `.env` into *Hmac Secret*.
    replace `YOUR_SPREADSHEET_ID` with the part of the spreadsheet's URL between
    `/d/` and `/edit`.
 
-Columns can be moved and new ones added, but their names have to stay.
+The columns are `Дата и час`, `Клиент`, `Телефон`, `Услуга`, `Майстор`,
+`Коментар`, `Тип`, `Статус`, `ID на събитието` (the last event applied) and
+`ID на резервацията` (how the row is found). They can be moved and new ones added,
+but their names have to stay.
+
+**A sheet from before `ID на резервацията`:** add that header to the first row
+before updating the workflow, and fill in the ids of the bookings that may still
+change. Nothing fails without it: the workflow adds the column itself. But a row
+without its booking's id is not found, so the first change of that booking makes
+a second row and leaves the old one as it was. While booking-api still has the
+event (7 days after delivery), this lists which id belongs to which row:
+
+```bash
+docker exec booking-api-postgres-1 psql -U root -d booking -c "SELECT id AS \"ID на събитието\", convert_from(payload, 'UTF8')::json->'data'->>'booking_id' AS \"ID на резервацията\" FROM outbox ORDER BY created_at"
+```
 
 ### 5. AI
 
@@ -145,10 +190,18 @@ scripts/send-test-event.sh events/question.json
 It prints `{"status":"processed"}`, and the row and the message appear. `events/`
 also has an ordinary booking, one without a comment and one that tries to give
 the model orders. Each run is a new booking; to see a repeat being recognised,
-pass the id that the previous run printed:
+pass the event id that the previous run printed:
 
 ```bash
 scripts/send-test-event.sh events/question.json <event id>
+```
+
+To change a booking, pass its id. `rescheduled`, `confirmed`, `cancelled` and
+`reopened` continue the story of `booking.json`, in this order:
+
+```bash
+scripts/send-test-event.sh events/booking.json
+BOOKING_ID=<booking id> scripts/send-test-event.sh events/rescheduled.json
 ```
 
 ### 7. Connect booking-api
@@ -184,6 +237,9 @@ publishes the result. `--restore <file>` puts a saved one back. The three nodes
 that depend on the AI provider (*Prepare AI request*, *Ask Claude*, *Read AI
 answer*) are left as they are in n8n, so another provider can be used there.
 
+When booking-api gets new kinds of events too, update n8n first. A workflow that
+does not know an event answers 422, and booking-api keeps sending it.
+
 ## Backups
 
 ```bash
@@ -211,8 +267,9 @@ docker exec -i booking-api-postgres-1 pg_restore -U root -d booking --clean --if
 | What | What happens |
 |---|---|
 | n8n is down or starting | The event waits in booking-api's outbox and is retried with growing pauses for about 3 days |
-| Google Sheets fails, or its tab or a column was renamed | The message goes out with a note that the row is still missing. n8n answers 5xx, and retries write only the row. If it was written after all, it is found by its event id and updated |
+| Google Sheets fails, or its tab or a column was renamed | The message goes out with a note that the row is still missing. n8n answers 5xx, and retries write only the row. If it was written after all, it is found by its booking id and updated |
 | Telegram fails | The row is written, n8n answers 5xx, and retries only send the message |
+| Events of one booking arrive in the wrong order | The newest version stays in the row; an older event that comes later is answered 200 `stale`. If the row could not be written yet, an older event may still write it, but is not announced, and the retry of the newer one puts it right |
 | Claude fails, is slower than 10 seconds, declines or answers off the schema | The row and the message go out without a draft, and the message says so. The model is asked at most 3 times per event, however many retries there are |
 | n8n is slower than the 30 seconds booking-api waits | booking-api sends the event again; that waits for the first run and then finds the event handled |
 | A service hangs | The run is stopped after a minute, and the next one starts. A run that was cut off had tried the row first, so its retry starts with the message |
@@ -233,9 +290,10 @@ test/run.sh
 
 imports the workflow into an empty n8n and runs it against local stand-ins for
 Google, Telegram and the Claude API: bad signatures, repeats, failures of each
-service, a restart of n8n, hostile comments. The workflow is the file from
-`workflows/`; only credentials are added. Inside the test network the real host
-names lead to [test/stub.mjs](test/stub.mjs), and there is no way out of it.
+service, changes in any order, a restart of n8n, hostile comments. The workflow is
+the file from `workflows/`; only credentials are added. Inside the test network
+the real host names lead to [test/stub.mjs](test/stub.mjs), and there is no way
+out of it.
 
 The stand-ins follow the public documentation of these APIs, so they show how the
 workflow behaves, not that Google, Telegram or Anthropic accept its requests, and
@@ -254,9 +312,12 @@ not how good the drafts are. That takes real keys: see step 6 above.
   remove it.** What limits the damage is that the model has no tools, knows
   nothing about other clients, and its text reaches only the owner.
 - **Personal data** stays in n8n's executions for a week and in the spreadsheet
-  until you delete it. The table of handled events has only ids, the type
-  of the comment and what was done, and is never cleaned.
-- **New bookings only.** A visit cancelled or moved later does not change the row.
+  until you delete it. The two data tables have only ids, versions, the type of
+  the comment and what was done, and are never cleaned.
+- **A booking that was changed before its first event arrived** is announced as
+  what it is now. If the owner had confirmed it by then, there is no message and
+  no draft, only the row.
+- **The client is not told** that a visit was moved or cancelled; the owner calls.
 - n8n listens on 127.0.0.1. To receive webhooks from another machine it needs a
   reverse proxy with HTTPS.
 

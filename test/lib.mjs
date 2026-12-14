@@ -31,10 +31,11 @@ export async function webhookReady() {
   throw new Error('the webhook was not registered in 30 seconds');
 }
 
-// An event from ../events with its own id; data replaces some of its fields.
+// An event from ../events with its own id, of a booking of its own; data replaces
+// some of its fields.
 export function makeEvent(file, data = {}, id = randomUUID()) {
   const event = JSON.parse(readFileSync(`/events/${file}.json`, 'utf8'));
-  return { ...event, id, data: { ...event.data, ...data } };
+  return { ...event, id, data: { ...event.data, booking_id: randomUUID(), ...data } };
 }
 
 export const sign = (timestamp, body, secret = process.env.WEBHOOK_SECRET) =>

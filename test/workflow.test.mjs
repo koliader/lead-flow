@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { before, beforeEach, describe, test } from 'node:test';
 import { control, deliver, knock, makeEvent, pause, reset, sign, state, table, webhookReady } from './lib.mjs';
 
@@ -43,8 +44,17 @@ describe('who gets in', () => {
   });
 
   test('a signed event of an unknown type is answered 422', async () => {
-    assert.equal((await deliver({ ...event, type: 'booking.cancelled' })).status, 422);
+    assert.equal((await deliver({ ...event, type: 'booking.deleted' })).status, 422);
+    assert.equal((await deliver({ ...event, type: 'constructor' })).status, 422);
     assert.equal((await deliver('not json')).status, 422);
+    assert.equal((await deliver('null')).status, 422);
+    await assertNothingHappened();
+  });
+
+  test('a booking in a state that is not known is answered 422', async () => {
+    for (const data of [{ status: 'done' }, { version: '2' }, { booking_id: undefined }]) {
+      assert.equal((await deliver(makeEvent('cancelled', data))).status, 422, JSON.stringify(data));
+    }
     await assertNothingHappened();
   });
 });
@@ -65,6 +75,7 @@ describe('a new booking', () => {
       'Тип': 'Въпрос',
       'Статус': 'Нова',
       'ID на събитието': event.id,
+      'ID на резервацията': event.data.booking_id,
     }]);
 
     assert.equal(got.messages.length, 1);
@@ -89,7 +100,7 @@ describe('a new booking', () => {
   });
 
   test('follows the order of the columns and leaves the owner\'s own ones alone', async () => {
-    const header = ['Бележки', 'ID на събитието', 'Телефон', 'Клиент', 'Статус', 'Тип', 'Коментар', 'Майстор', 'Услуга', 'Дата и час'];
+    const header = ['Бележки', 'ID на резервацията', 'ID на събитието', 'Телефон', 'Клиент', 'Статус', 'Тип', 'Коментар', 'Майстор', 'Услуга', 'Дата и час'];
     await control({ rows: [header] });
     const event = makeEvent('booking');
     await deliver(event);
@@ -242,7 +253,7 @@ describe('the same event again', () => {
     const event = makeEvent('question');
     await deliver(makeEvent('booking'));
     const [header, other] = (await state()).rows;
-    const written = header.map((name) => (name === 'ID на събитието' ? event.id : 'записано'));
+    const written = header.map((name) => (name === 'ID на резервацията' ? event.data.booking_id : 'записано'));
     await control({ rows: [header, written, other] });
 
     assert.equal((await deliver(event)).status, 200);
@@ -334,8 +345,240 @@ describe('the AI', () => {
   });
 });
 
+describe('a changed booking', () => {
+  // The events of one booking, in the order they happened.
+  const story = (data = {}) => {
+    const booking_id = randomUUID();
+    const event = (file) => makeEvent(file, { booking_id, ...data });
+    return {
+      created: event('booking'), rescheduled: event('rescheduled'), confirmed: event('confirmed'),
+      cancelled: event('cancelled'), reopened: event('reopened'),
+    };
+  };
+  const processed = { status: 200, answer: { status: 'processed' } };
+  const stale = { status: 200, answer: { status: 'stale' } };
+  const duplicate = { status: 200, answer: { status: 'duplicate' } };
+  const texts = async () => (await state()).messages.map(({ text }) => text);
+
+  test('keeps its one row, through every change', async () => {
+    const { created, ...changes } = story();
+    await deliver(created);
+    const [first] = table(await state());
+    assert.equal(first['Тип'], 'Въпрос');
+
+    const moved = { 'Дата и час': '2027-01-13 15:30', 'Майстор': 'Елена' };
+    const expected = { rescheduled: 'Нова', confirmed: 'Потвърдена', cancelled: 'Отменена', reopened: 'Нова' };
+    for (const [name, status] of Object.entries(expected)) {
+      assert.deepEqual(await deliver(changes[name]), processed, name);
+      assert.deepEqual(table(await state()), [{ ...first, ...moved, 'Статус': status, 'ID на събитието': changes[name].id }], name);
+    }
+    assert.equal((await state()).aiRequests.length, 1, 'only about the new booking');
+  });
+
+  const messages = {
+    cancelled: [
+      '<b>Отменен час: Дамско подстригване</b>',
+      '<b>Майстор:</b> Елена',
+      '<b>Кога:</b> сряда, 13.01.2027, 15:30',
+      '<b>Клиент:</b> Ивана Примерова',
+      '<b>Телефон:</b> +359 88 000 0001',
+    ],
+    rescheduled: [
+      '<b>Преместен час: Дамско подстригване</b>',
+      '<b>Майстор:</b> Мария → Елена',
+      '<b>Кога:</b> вторник, 12.01.2027, 10:00 → сряда, 13.01.2027, 15:30',
+      '<b>Клиент:</b> Ивана Примерова',
+      '<b>Телефон:</b> +359 88 000 0001',
+    ],
+    reopened: [
+      '<b>Възстановен час: Дамско подстригване</b>',
+      '<b>Майстор:</b> Елена',
+      '<b>Кога:</b> сряда, 13.01.2027, 15:30',
+      '<b>Клиент:</b> Ивана Примерова',
+      '<b>Телефон:</b> +359 88 000 0001',
+    ],
+  };
+  for (const [name, lines] of Object.entries(messages)) {
+    test(`is announced once: ${name}`, async () => {
+      const event = story()[name];
+      assert.deepEqual(await deliver(event), processed);
+      assert.deepEqual(await deliver(event), duplicate);
+      assert.deepEqual(await texts(), [lines.join('\n')]);
+      assert.equal((await state()).aiRequests.length, 0);
+    });
+  }
+
+  test('shows as changed only what was: the master, or the time', async () => {
+    const { starts_at, ends_at, master } = makeEvent('rescheduled').data;
+    await deliver(makeEvent('rescheduled', { previous: { starts_at, ends_at, master: 'Мария' } }));
+    await deliver(makeEvent('rescheduled', { previous: { starts_at: '2027-01-12T08:00:00Z', ends_at, master } }));
+    const [otherMaster, otherTime] = await texts();
+    assert.match(otherMaster, /Майстор:<\/b> Мария → Елена\n<b>Кога:<\/b> сряда, 13\.01\.2027, 15:30\n/);
+    assert.match(otherTime, /Майстор:<\/b> Елена\n<b>Кога:<\/b> вторник, 12\.01\.2027, 10:00 → сряда/);
+  });
+
+  test('is not announced when the owner confirmed it, or took that back', async () => {
+    const { confirmed } = story();
+    const reopened = makeEvent('reopened', { booking_id: confirmed.data.booking_id, version: 4, previous: { status: 'confirmed' } });
+    for (const event of [confirmed, reopened]) {
+      assert.deepEqual(await deliver(event), processed);
+      assert.deepEqual(await deliver(event), duplicate);
+    }
+    const got = await state();
+    assert.equal(table(got)[0]['Статус'], 'Нова');
+    assert.deepEqual([got.messages, got.aiRequests], [[], []]);
+  });
+
+  test('stays cancelled when the news of the booking comes late', async () => {
+    const { created, cancelled } = story();
+    assert.deepEqual(await deliver(cancelled), processed);
+    const before = await state();
+    assert.deepEqual(await deliver(created), stale);
+    assert.deepEqual(await deliver(created), stale);
+    assert.deepEqual(await state(), before, 'no row, no message, no question to the AI');
+    assert.equal(table(before)[0]['Статус'], 'Отменена');
+    assert.equal(before.messages.length, 1);
+  });
+
+  test('ends as the newest version when all come in reverse', async () => {
+    const { created, rescheduled, confirmed } = story();
+    assert.deepEqual(await deliver(confirmed), processed);
+    assert.deepEqual(await deliver(rescheduled), stale);
+    assert.deepEqual(await deliver(created), stale);
+    const rows = table(await state());
+    assert.equal(rows.length, 1);
+    assert.deepEqual([rows[0]['Статус'], rows[0]['Дата и час'], rows[0]['ID на събитието']],
+      ['Потвърдена', '2027-01-13 15:30', confirmed.id]);
+    assert.deepEqual(await texts(), []);
+  });
+
+  test('gets a row if it has none, without a type', async () => {
+    await deliver(makeEvent('question'));
+    const { rescheduled } = story();
+    await deliver(rescheduled);
+    const rows = table(await state());
+    assert.equal(rows.length, 2);
+    assert.equal(rows[1]['ID на резервацията'], rescheduled.data.booking_id);
+    assert.equal(rows[1]['Клиент'], 'Ивана Примерова');
+    assert.ok(!rows[1]['Тип']);
+  });
+
+  test('leaves the other rows, the owner\'s columns and the type alone', async () => {
+    const { created, cancelled } = story();
+    await deliver(makeEvent('question'));
+    await deliver(created);
+    const { rows } = await state();
+    const notes = ['Бележки', 'обича кафе', 'алергия към амоняк'];
+    const types = ['Тип', 'Въпрос', 'написано на ръка'];
+    const typeAt = rows[0].indexOf('Тип');
+    await control({ rows: rows.map((row, i) => [notes[i], ...row.with(typeAt, types[i])]) });
+    const [otherRow] = table(await state());
+
+    await deliver(cancelled);
+    const after = table(await state());
+    assert.deepEqual(after[0], otherRow);
+    assert.deepEqual([after[1]['Бележки'], after[1]['Тип'], after[1]['Статус']], [notes[2], types[2], 'Отменена']);
+    assert.equal(after.length, 2);
+  });
+
+  test('keeps the message intact whatever the client typed', async () => {
+    const data = {
+      client_name: '<b>O\'Нийл</b> & http://example.com @name', service: 'Боя & <кичури>', master: 'Ана <1>',
+      previous: { starts_at: '2027-01-12T08:00:00Z', ends_at: '2027-01-12T08:45:00Z', master: 'Мария & Ко' },
+    };
+    assert.deepEqual(await deliver(makeEvent('rescheduled', data)), processed);
+    const [text] = await texts();
+    assert.ok(text.includes('&lt;b&gt;O\'Нийл&lt;/b&gt; &amp; http://example.⁠com @⁠name'), text);
+    assert.ok(text.includes('Боя &amp; &lt;кичури&gt;'), text);
+    assert.ok(text.includes('Мария &amp; Ко → Ана &lt;1&gt;'), text);
+  });
+
+  test('is announced while Google Sheets is down, and gets into its row later', async () => {
+    const { created, cancelled } = story();
+    await deliver(created);
+    await control({ sheets: 'down' });
+    assert.ok((await deliver(cancelled)).status >= 500);
+    assert.ok((await deliver(cancelled)).status >= 500);
+    assert.match((await texts())[1], /Отменен час[^]*Редът в таблицата още не е обновен/);
+
+    await control({ sheets: 'ok' });
+    assert.deepEqual(await deliver(cancelled), processed);
+    const got = await state();
+    assert.equal(table(got).length, 1);
+    assert.equal(table(got)[0]['Статус'], 'Отменена');
+    assert.equal(got.messages.length, 2);
+  });
+
+  test('is in its row while Telegram is down, and is announced later', async () => {
+    const { cancelled } = story();
+    await control({ telegram: 'down' });
+    assert.ok((await deliver(cancelled)).status >= 500);
+    assert.equal(table(await state())[0]['Статус'], 'Отменена');
+
+    await control({ telegram: 'ok' });
+    assert.deepEqual(await deliver(cancelled), processed);
+    const got = await state();
+    assert.equal(table(got).length, 1);
+    assert.equal(got.messages.length, 1);
+    assert.doesNotMatch(got.messages[0].text, /Редът/);
+  });
+
+  // The version is only kept once the row is written, so the older event is not
+  // stale here. The row goes through both states; the owner hears the last one.
+  test('is not announced as new after it was as cancelled, with Google Sheets down in between', async () => {
+    const { created, cancelled } = story();
+    await control({ sheets: 'down' });
+    assert.ok((await deliver(cancelled)).status >= 500);
+    await control({ sheets: 'ok' });
+    assert.deepEqual(await deliver(created), processed);
+    assert.deepEqual(await deliver(cancelled), processed);
+    const got = await state();
+    assert.equal(table(got).length, 1);
+    assert.equal(table(got)[0]['Статус'], 'Отменена');
+    assert.equal(got.messages.length, 1);
+    assert.match(got.messages[0].text, /Отменен час/);
+  });
+
+  test('of a booking announced in the old format, without a version, is the newer one', async () => {
+    const { created, cancelled } = story();
+    delete created.data.version;
+    delete created.data.status;
+    assert.deepEqual(await deliver(created), processed);
+    assert.equal(table(await state())[0]['Статус'], 'Нова');
+    assert.deepEqual(await deliver(cancelled), processed);
+    assert.equal(table(await state())[0]['Статус'], 'Отменена');
+
+    const other = story();
+    delete other.created.data.version;
+    await deliver(other.cancelled);
+    assert.deepEqual(await deliver(other.created), stale);
+  });
+
+  // What a sheet from before this column looks like, see the README.
+  test('in a sheet without the booking id gets the column, and a second row', async () => {
+    const { created, cancelled } = story();
+    await deliver(created);
+    const { rows } = await state();
+    await control({ rows: rows.map((row) => row.slice(0, -1)) });
+    assert.equal((await state()).rows[0].at(-1), 'ID на събитието');
+
+    assert.deepEqual(await deliver(cancelled), processed);
+    const after = table(await state());
+    assert.equal((await state()).rows[0].at(-1), 'ID на резервацията');
+    assert.deepEqual(after.map((row) => row['Статус']), ['Нова', 'Отменена']);
+
+    // With the id filled in by hand there is one.
+    await control({ rows: rows.map((row) => [...row]) });
+    const reopened = makeEvent('reopened', { booking_id: created.data.booking_id });
+    await deliver(reopened);
+    assert.deepEqual(table(await state()).map((row) => row['ID на събитието']), [reopened.id]);
+  });
+});
+
 // Read by restart.test.mjs: handled now, sent again after n8n has restarted.
 test('leaves one event behind for the restart', async () => {
   const id = '00000000-0000-4000-8000-00000000000a';
   assert.equal((await deliver(makeEvent('booking', {}, id))).status, 200);
+  const booking_id = '00000000-0000-4000-8000-00000000000b';
+  assert.equal((await deliver(makeEvent('cancelled', { booking_id }))).status, 200);
 });
