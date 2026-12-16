@@ -560,7 +560,7 @@ describe('a changed booking', () => {
     assert.deepEqual(await deliver(other.created), stale);
   });
 
-  // What a sheet from before this column looks like, see the README.
+  // What a sheet from before this column looks like, see docs/setup.md.
   test('in a sheet without the booking id gets the column, and a second row', async () => {
     const { created, cancelled } = story();
     await deliver(created);

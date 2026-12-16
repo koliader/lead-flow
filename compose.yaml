@@ -1,4 +1,4 @@
-# n8n with the lead-flow workflow. See README.md for the setup.
+# n8n with the lead-flow workflow. See docs/setup.md for the setup.
 name: lead-flow
 
 services:
