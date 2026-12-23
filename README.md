@@ -10,6 +10,10 @@ It is an [n8n](https://n8n.io) workflow that receives webhooks from
 [booking-api](https://github.com/koliader/booking-api), the backend of the
 [demo site](https://koliader.github.io/salon-demo/).
 
+[![A frame from the demo video: the workflow checks the signature of a request](docs/demo.jpg)](https://koliader.github.io/lead-flow.mp4)
+
+[Watch the demo video (1:28)](https://koliader.github.io/lead-flow.mp4)
+
 **The salon is fictional,** and so are all names and phone numbers here. This is a
 portfolio project, not a product in use.
 
